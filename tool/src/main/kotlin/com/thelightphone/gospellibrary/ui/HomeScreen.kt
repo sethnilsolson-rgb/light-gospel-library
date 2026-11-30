@@ -3,29 +3,24 @@ package com.thelightphone.gospellibrary.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.ComeFollowMeData
-import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelRepository
-import com.thelightphone.gospellibrary.data.HandbookData
-import com.thelightphone.gospellibrary.data.HymnsData
 import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.model.ComeFollowMeWeek
-import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -40,7 +35,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
-import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -63,30 +57,12 @@ class HomeScreenViewModel(
     private val _noteCount = MutableStateFlow(0)
     val noteCount: StateFlow<Int> = _noteCount.asStateFlow()
 
-    private val _latestConferenceTitle = MutableStateFlow("October 2026 Conference")
-    val latestConferenceTitle: StateFlow<String> = _latestConferenceTitle.asStateFlow()
-
-    private val _latestConferenceSubtitle = MutableStateFlow("38 complete talks • Tap to read or update")
-    val latestConferenceSubtitle: StateFlow<String> = _latestConferenceSubtitle.asStateFlow()
-
-    private val _homeAndChurchHymnCount = MutableStateFlow(90)
-    val homeAndChurchHymnCount: StateFlow<Int> = _homeAndChurchHymnCount.asStateFlow()
-
-    private val _classicHymnCount = MutableStateFlow(338)
-    val classicHymnCount: StateFlow<Int> = _classicHymnCount.asStateFlow()
-
-    private val _handbookChapterCount = MutableStateFlow(40)
-    val handbookChapterCount: StateFlow<Int> = _handbookChapterCount.asStateFlow()
-
     private val _currentComeFollowMe = MutableStateFlow<ComeFollowMeWeek?>(null)
     val currentComeFollowMe: StateFlow<ComeFollowMeWeek?> = _currentComeFollowMe.asStateFlow()
 
     private var lastReadJob: Job? = null
     private var bookmarkJob: Job? = null
     private var noteCountJob: Job? = null
-    private var conferenceJob: Job? = null
-    private var hymnsJob: Job? = null
-    private var handbookJob: Job? = null
     private var comeFollowMeJob: Job? = null
     private var hasSyncedOnLaunch = false
 
@@ -116,37 +92,6 @@ class HomeScreenViewModel(
         noteCountJob = viewModelScope.launch {
             repository.noteCount.collect { count ->
                 _noteCount.value = count
-            }
-        }
-
-        conferenceJob?.cancel()
-        conferenceJob = viewModelScope.launch {
-            repository.conferenceTalks.collect { talks ->
-                val periods = GeneralConferenceData.getConferencePeriods(talks)
-                val topPeriod = periods.firstOrNull()
-                if (topPeriod != null) {
-                    _latestConferenceTitle.value = "${topPeriod.name} Conference"
-                    val talkCount = topPeriod.sessions.sumOf { it.talks.size }
-                    _latestConferenceSubtitle.value = "$talkCount complete talks • Tap to read or update"
-                }
-            }
-        }
-
-        hymnsJob?.cancel()
-        hymnsJob = viewModelScope.launch {
-            repository.syncedHymns.collect { synced ->
-                val hcCount = HymnsData.getHymnsForBook(HymnBook.HOME_AND_CHURCH, synced).size
-                val classicCount = HymnsData.getHymnsForBook(HymnBook.CLASSIC_1985, synced).size
-                if (hcCount > 0) _homeAndChurchHymnCount.value = hcCount
-                if (classicCount > 0) _classicHymnCount.value = classicCount
-            }
-        }
-
-        handbookJob?.cancel()
-        handbookJob = viewModelScope.launch {
-            repository.syncedHandbookChapters.collect { synced ->
-                val count = HandbookData.getChapters(synced).size
-                if (count > 0) _handbookChapterCount.value = count
             }
         }
 
@@ -207,21 +152,19 @@ class HomeScreen(
         val lastRead by viewModel.lastRead.collectAsState()
         val bookmarkCount by viewModel.bookmarkCount.collectAsState()
         val noteCount by viewModel.noteCount.collectAsState()
-        val latestConferenceTitle by viewModel.latestConferenceTitle.collectAsState()
-        val latestConferenceSubtitle by viewModel.latestConferenceSubtitle.collectAsState()
-        val homeAndChurchHymnCount by viewModel.homeAndChurchHymnCount.collectAsState()
-        val classicHymnCount by viewModel.classicHymnCount.collectAsState()
-        val handbookChapterCount by viewModel.handbookChapterCount.collectAsState()
         val currentComeFollowMe by viewModel.currentComeFollowMe.collectAsState()
+        val bookOfMormon = StandardWorksData.volumes.first { it.id == "bofm" }
 
         LightTheme(colors = themeColors) {
+            val content = LightThemeTokens.colors.content
+            val sidePad = 1.5f.gridUnitsAsDp()
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Minimal Top Bar with Search (left) & Settings (right)
                     BatteryTopBar(
                         leftButton = LightBarButton.LightIcon(
                             icon = LightIcons.SEARCH,
@@ -249,16 +192,24 @@ class HomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(start = 1.5f.gridUnitsAsDp())
+                            .padding(start = sidePad)
                     ) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                        // Continue Reading (if present)
+                        // 1. Continue Reading (when present)
                         lastRead?.let { recent ->
+                            val pctSuffix = if (recent.scrollPermille > 15) {
+                                "${((recent.scrollPermille + 5) / 10).coerceIn(1, 100)}%"
+                            } else null
+                            val subtitleLine = listOfNotNull(
+                                recent.subtitle?.takeIf { it.isNotBlank() },
+                                pctSuffix,
+                            ).joinToString(" · ")
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 10.dp)
+                                    .padding(end = sidePad, top = 8.dp, bottom = 12.dp)
                                     .lightClickable {
                                         navigateTo(screenFactory = { act ->
                                             ReaderScreen(act, recent.contentId, recent.scrollPermille)
@@ -269,17 +220,12 @@ class HomeScreen(
                                     text = "CONTINUE READING",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
-                                    modifier = Modifier.padding(bottom = 4.dp)
+                                    modifier = Modifier.padding(bottom = 3.dp)
                                 )
                                 LightText(
                                     text = recent.title,
                                     variant = LightTextVariant.Subheading
                                 )
-                                val pctSuffix = if (recent.scrollPermille > 15) {
-                                    "${((recent.scrollPermille + 5) / 10).coerceIn(1, 100)}% in"
-                                } else null
-                                val subtitleLine = listOfNotNull(recent.subtitle?.takeIf { it.isNotBlank() }, pctSuffix)
-                                    .joinToString(" • ")
                                 if (subtitleLine.isNotBlank()) {
                                     LightText(
                                         text = subtitleLine,
@@ -289,69 +235,43 @@ class HomeScreen(
                                     )
                                 }
                             }
-
-                            Spacer(modifier = Modifier.height(16.dp))
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = content.copy(alpha = 0.2f),
+                                modifier = Modifier.padding(end = sidePad),
+                            )
                         }
 
-                        // This Week's Come, Follow Me
+                        // 2. Come, Follow Me (this week)
+                        val cfm = currentComeFollowMe
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 10.dp)
+                                .padding(end = sidePad, top = 12.dp, bottom = 12.dp)
                                 .lightClickable {
                                     navigateTo(screenFactory = { act ->
                                         ComeFollowMeScreen(act)
                                     })
                                 }
                         ) {
-                            val cfm = currentComeFollowMe
                             LightText(
                                 text = if (cfm != null) {
-                                    "COME, FOLLOW ME • ${cfm.dateRange.uppercase()}"
+                                    "COME, FOLLOW ME · ${cfm.dateRange.uppercase()}"
                                 } else {
                                     "COME, FOLLOW ME"
                                 },
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
-                                modifier = Modifier.padding(bottom = 4.dp)
+                                modifier = Modifier.padding(bottom = 3.dp)
                             )
                             LightText(
                                 text = cfm?.reading ?: "Weekly Study Schedule",
                                 variant = LightTextVariant.Subheading
                             )
                             val cfmDetail = cfm?.title?.takeIf { it.isNotBlank() }
-                                ?: "Tap for this week's chapters & lesson"
-                            LightText(
-                                text = cfmDetail,
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        // Bookmarks & Notes Quick Entry
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 10.dp)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        BookmarksScreen(act)
-                                    })
-                                },
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            if (cfmDetail != null) {
                                 LightText(
-                                    text = "Bookmarks & Notes",
-                                    variant = LightTextVariant.Subheading
-                                )
-                                val bmLabel = if (bookmarkCount == 1) "1 bookmark" else "$bookmarkCount bookmarks"
-                                val noteLabel = if (noteCount == 1) "1 note" else "$noteCount notes"
-                                LightText(
-                                    text = "$noteLabel • $bmLabel",
+                                    text = cfmDetail,
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                     modifier = Modifier.padding(top = 2.dp)
@@ -359,170 +279,114 @@ class HomeScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        // Standard Works Section
-                        LightText(
-                            text = "STANDARD WORKS",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(bottom = 6.dp)
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        StandardWorksData.volumes.forEach { volume ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp)
-                                    .lightClickable {
-                                        if (volume.id == "dc") {
-                                            val dcBook = StandardWorksData.getBooksForVolume("dc").first()
-                                            navigateTo(screenFactory = { act ->
-                                                ChapterPickerScreen(act, dcBook)
-                                            })
-                                        } else {
-                                            navigateTo(screenFactory = { act ->
-                                                BookListScreen(act, volume)
-                                            })
-                                        }
-                                    }
-                            ) {
-                                LightText(
-                                    text = volume.shortTitle,
-                                    variant = LightTextVariant.Subheading
-                                )
-                                val count = if (volume.id == "dc") "138 sections" else "${volume.bookCount} books"
-                                LightText(
-                                    text = count,
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(top = 2.dp)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        // General Conference Section
-                        LightText(
-                            text = "GENERAL CONFERENCE",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(bottom = 6.dp)
+                        // 3. Book of Mormon (1-tap daily reading)
+                        HomeLibraryRow(
+                            title = bookOfMormon.shortTitle,
+                            subtitle = null,
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    BookListScreen(act, bookOfMormon)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        ConferenceListScreen(act)
-                                    })
-                                }
-                        ) {
-                            LightText(
-                                text = latestConferenceTitle,
-                                variant = LightTextVariant.Subheading
-                            )
-                            LightText(
-                                text = latestConferenceSubtitle,
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        // Hymns Section (Both New & Classic Hymnbooks)
-                        LightText(
-                            text = "HYMNS",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(bottom = 6.dp)
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        HymnListScreen(act, HymnBook.HOME_AND_CHURCH.id)
-                                    })
-                                }
-                        ) {
-                            LightText(
-                                text = HymnBook.HOME_AND_CHURCH.title,
-                                variant = LightTextVariant.Subheading
-                            )
-                            LightText(
-                                text = "$homeAndChurchHymnCount hymns • Tap to read or update",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        HymnListScreen(act, HymnBook.CLASSIC_1985.id)
-                                    })
-                                }
-                        ) {
-                            LightText(
-                                text = HymnBook.CLASSIC_1985.title,
-                                variant = LightTextVariant.Subheading
-                            )
-                            LightText(
-                                text = "$classicHymnCount hymns • Complete classic hymnbook",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        // General Handbook Section
-                        LightText(
-                            text = "GENERAL HANDBOOK",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(bottom = 6.dp)
+                        // 4. Scriptures (All Standard Works)
+                        HomeLibraryRow(
+                            title = "Scriptures",
+                            subtitle = "All Standard Works",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    ScripturesHubScreen(act)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
                         )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        HandbookListScreen(act)
-                                    })
-                                }
-                        ) {
-                            LightText(
-                                text = "General Handbook",
-                                variant = LightTextVariant.Subheading
-                            )
-                            LightText(
-                                text = "$handbookChapterCount chapters • Serving in the Church",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        // 5. Bookmarks & Notes
+                        val notesSummary = buildList {
+                            if (noteCount > 0) add(if (noteCount == 1) "1 note" else "$noteCount notes")
+                            if (bookmarkCount > 0) add(if (bookmarkCount == 1) "1 bookmark" else "$bookmarkCount bookmarks")
+                        }.joinToString(" · ").ifBlank { null }
+                        HomeLibraryRow(
+                            title = "Bookmarks & Notes",
+                            subtitle = notesSummary,
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    BookmarksScreen(act)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = content.copy(alpha = 0.16f),
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        // 6. More (General Conference, Hymns, General Handbook)
+                        HomeLibraryRow(
+                            title = "More",
+                            subtitle = "Conference · Hymns · Handbook",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    LibraryMoreScreen(act)
+                                })
+                            },
+                            modifier = Modifier.padding(end = sidePad),
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HomeLibraryRow(
+    title: String,
+    subtitle: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .lightClickable(onClick = onClick)
+            .padding(vertical = 12.dp),
+    ) {
+        LightText(
+            text = title,
+            variant = LightTextVariant.Subheading,
+        )
+        if (!subtitle.isNullOrBlank()) {
+            LightText(
+                text = subtitle,
+                variant = LightTextVariant.Detail,
+                lighten = true,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
     }
 }
