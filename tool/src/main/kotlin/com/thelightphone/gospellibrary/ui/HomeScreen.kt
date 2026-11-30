@@ -375,7 +375,7 @@ class HomeScreen(
                             title = "More",
                             topKicker = null,
                             subtitle = null,
-                            trailing = "Conference · Hymns",
+                            trailing = "Conference · Hymns · General Handbook",
                             onClick = {
                                 navigateTo(screenFactory = { act ->
                                     LibraryMoreScreen(act)
