@@ -320,6 +320,9 @@ object WordNoteUtils {
             ContentType.HANDBOOK -> {
                 "General Handbook" to chapter.title
             }
+            ContentType.COME_FOLLOW_ME -> {
+                "Come, Follow Me" to chapter.title
+            }
         }
     }
 
@@ -400,6 +403,17 @@ object WordNoteUtils {
                 isSingleBook = true,
                 bookKey = "handbook",
                 bookTitle = "General Handbook",
+                bookOrder = 0,
+            )
+        }
+        if (id.startsWith("cfm/")) {
+            return ResolvedNoteLocation(
+                volumeKey = "cfm",
+                volumeTitle = "Come, Follow Me",
+                volumeOrder = 6,
+                isSingleBook = true,
+                bookKey = "cfm",
+                bookTitle = "Come, Follow Me",
                 bookOrder = 0,
             )
         }

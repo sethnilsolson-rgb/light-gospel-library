@@ -5,7 +5,27 @@ enum class ContentType {
     GENERAL_CONFERENCE,
     HYMN,
     HANDBOOK,
+    COME_FOLLOW_ME,
 }
+
+data class ComeFollowMeChapterLink(
+    val label: String,
+    val contentId: String,
+)
+
+data class ComeFollowMeWeek(
+    val id: String,
+    val year: Int,
+    val weekNumber: Int,
+    val volume: String,
+    val uri: String,
+    val dateRange: String,
+    val startDate: String, // YYYY-MM-DD (inclusive Monday)
+    val endDate: String,   // YYYY-MM-DD (inclusive Sunday)
+    val reading: String,
+    val title: String,
+    val paragraphs: List<String>,
+)
 
 data class HandbookChapterItem(
     val id: String,

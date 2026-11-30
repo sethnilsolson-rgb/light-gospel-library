@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.thelightphone.gospellibrary.data.ComeFollowMeData
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.HandbookData
@@ -23,6 +24,7 @@ import com.thelightphone.gospellibrary.data.HymnsData
 import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.LastReadEntity
+import com.thelightphone.gospellibrary.model.ComeFollowMeWeek
 import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
@@ -76,12 +78,16 @@ class HomeScreenViewModel(
     private val _handbookChapterCount = MutableStateFlow(40)
     val handbookChapterCount: StateFlow<Int> = _handbookChapterCount.asStateFlow()
 
+    private val _currentComeFollowMe = MutableStateFlow<ComeFollowMeWeek?>(null)
+    val currentComeFollowMe: StateFlow<ComeFollowMeWeek?> = _currentComeFollowMe.asStateFlow()
+
     private var lastReadJob: Job? = null
     private var bookmarkJob: Job? = null
     private var noteCountJob: Job? = null
     private var conferenceJob: Job? = null
     private var hymnsJob: Job? = null
     private var handbookJob: Job? = null
+    private var comeFollowMeJob: Job? = null
     private var hasSyncedOnLaunch = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -89,6 +95,8 @@ class HomeScreenViewModel(
         repository.ensureConferenceAssetLoaded()
         repository.ensureHymnsLoaded()
         repository.ensureHandbookLoaded()
+        repository.ensureComeFollowMeLoaded()
+        _currentComeFollowMe.value = ComeFollowMeData.getWeekForDate()
 
         lastReadJob?.cancel()
         lastReadJob = viewModelScope.launch {
@@ -139,6 +147,15 @@ class HomeScreenViewModel(
             repository.syncedHandbookChapters.collect { synced ->
                 val count = HandbookData.getChapters(synced).size
                 if (count > 0) _handbookChapterCount.value = count
+            }
+        }
+
+        comeFollowMeJob?.cancel()
+        comeFollowMeJob = viewModelScope.launch {
+            repository.comeFollowMeWeeks.collect { weeks ->
+                if (weeks.isNotEmpty()) {
+                    _currentComeFollowMe.value = ComeFollowMeData.getWeekForDate(weeks = weeks)
+                }
             }
         }
 
@@ -195,6 +212,7 @@ class HomeScreen(
         val homeAndChurchHymnCount by viewModel.homeAndChurchHymnCount.collectAsState()
         val classicHymnCount by viewModel.classicHymnCount.collectAsState()
         val handbookChapterCount by viewModel.handbookChapterCount.collectAsState()
+        val currentComeFollowMe by viewModel.currentComeFollowMe.collectAsState()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -274,6 +292,44 @@ class HomeScreen(
 
                             Spacer(modifier = Modifier.height(16.dp))
                         }
+
+                        // This Week's Come, Follow Me
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp)
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act ->
+                                        ComeFollowMeScreen(act)
+                                    })
+                                }
+                        ) {
+                            val cfm = currentComeFollowMe
+                            LightText(
+                                text = if (cfm != null) {
+                                    "COME, FOLLOW ME • ${cfm.dateRange.uppercase()}"
+                                } else {
+                                    "COME, FOLLOW ME"
+                                },
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                            LightText(
+                                text = cfm?.reading ?: "Weekly Study Schedule",
+                                variant = LightTextVariant.Subheading
+                            )
+                            val cfmDetail = cfm?.title?.takeIf { it.isNotBlank() }
+                                ?: "Tap for this week's chapters & lesson"
+                            LightText(
+                                text = cfmDetail,
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
 
                         // Bookmarks & Notes Quick Entry
                         Row(

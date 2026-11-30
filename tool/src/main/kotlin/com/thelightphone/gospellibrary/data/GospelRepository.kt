@@ -8,6 +8,7 @@ import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.db.SyncedHandbookChapterEntity
 import com.thelightphone.gospellibrary.db.SyncedHymnEntity
+import com.thelightphone.gospellibrary.model.ComeFollowMeWeek
 import com.thelightphone.gospellibrary.model.ConferencePeriod
 import com.thelightphone.gospellibrary.model.ConferenceSessionGroup
 import com.thelightphone.gospellibrary.model.ConferenceTalk
@@ -57,6 +58,11 @@ data class HandbookSyncStatus(
     val updatedCount: Int,
 )
 
+data class ComeFollowMeSyncStatus(
+    val message: String,
+    val updatedCount: Int,
+)
+
 class GospelRepository(
     private val database: GospelDatabase,
     var assetStreamProvider: ((String) -> InputStream?)? = null,
@@ -73,11 +79,16 @@ class GospelRepository(
     private val _fontSize = MutableStateFlow(ReaderFontSize.REGULAR)
     val fontSize: StateFlow<ReaderFontSize> = _fontSize.asStateFlow()
 
+    private val _comeFollowMeWeeks = MutableStateFlow<List<ComeFollowMeWeek>>(emptyList())
+    val comeFollowMeWeeks: StateFlow<List<ComeFollowMeWeek>> = _comeFollowMeWeeks.asStateFlow()
+
     init {
         ioScope.launch {
             GeneralConferenceData.ensureBundledLoaded(assetStreamProvider)
             HymnsData.ensureBundledLoaded(assetStreamProvider)
             HandbookData.ensureBundledLoaded(assetStreamProvider)
+            ComeFollowMeData.ensureLoaded(assetStreamProvider, appFilesDir)
+            _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
             loadReaderPrefsFromDisk()
         }
     }
@@ -86,6 +97,8 @@ class GospelRepository(
         if (dir != null && appFilesDir == null) {
             appFilesDir = dir
             ioScope.launch {
+                ComeFollowMeData.ensureLoaded(assetStreamProvider, dir)
+                _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
                 loadReaderPrefsFromDisk()
             }
         }
@@ -170,6 +183,14 @@ class GospelRepository(
 
     fun ensureHandbookLoaded() {
         HandbookData.ensureBundledLoaded(assetStreamProvider)
+    }
+
+    fun ensureComeFollowMeLoaded() {
+        ComeFollowMeData.ensureLoaded(assetStreamProvider, appFilesDir)
+        val loaded = ComeFollowMeData.getAllWeeks()
+        if (loaded.isNotEmpty() && _comeFollowMeWeeks.value != loaded) {
+            _comeFollowMeWeeks.value = loaded
+        }
     }
 
     fun isChapterBookmarked(contentId: String): Flow<Boolean> =
@@ -611,6 +632,33 @@ class GospelRepository(
         )
     }
 
+    suspend fun syncComeFollowMeUpdates(): ComeFollowMeSyncStatus = withContext(Dispatchers.IO) {
+        ensureComeFollowMeLoaded()
+        val existing = ComeFollowMeData.getAllWeeks()
+        val result = ComeFollowMeSyncService.fetchUpdates(existing)
+        if (result.updatedWeeks.isNotEmpty()) {
+            ComeFollowMeData.saveSyncedWeeks(appFilesDir, result.updatedWeeks)
+            val all = ComeFollowMeData.getAllWeeks()
+            _comeFollowMeWeeks.value = all
+            val yearsStr = result.syncedYears.sorted().joinToString(", ")
+            return@withContext ComeFollowMeSyncStatus(
+                message = "Updated ${result.updatedWeeks.size} lessons ($yearsStr)",
+                updatedCount = result.updatedWeeks.size,
+            )
+        }
+        if (result.hadNetworkError) {
+            return@withContext ComeFollowMeSyncStatus(
+                message = "Unable to connect. Check internet and try again.",
+                updatedCount = 0,
+            )
+        }
+        val years = ComeFollowMeData.getAvailableYears(existing).joinToString("–")
+        ComeFollowMeSyncStatus(
+            message = if (years.isNotBlank()) "Up to date ($years)" else "Up to date",
+            updatedCount = 0,
+        )
+    }
+
     suspend fun getConferencePeriods(langCode: String = GospelLanguage.ENG.code): List<ConferencePeriod> =
         withContext(Dispatchers.IO) {
             ensureConferenceAssetLoaded()
@@ -800,6 +848,10 @@ class GospelRepository(
                 val synced = database.handbookDao().getAllSyncedChaptersSync()
                 HandbookData.getChapterContent(contentId, synced)
             }
+            contentId.startsWith("cfm/") -> {
+                ensureComeFollowMeLoaded()
+                ComeFollowMeData.getWeekContent(contentId)
+            }
             else -> null
         }
     }
@@ -858,6 +910,7 @@ class GospelRepository(
                         ensureConferenceAssetLoaded()
                         ensureHymnsLoaded()
                         ensureHandbookLoaded()
+                        ensureComeFollowMeLoaded()
                     }
                 }
                 if (filesDir != null) {

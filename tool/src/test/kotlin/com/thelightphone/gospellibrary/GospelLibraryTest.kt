@@ -1,5 +1,7 @@
 package com.thelightphone.gospellibrary
 
+import com.thelightphone.gospellibrary.data.ComeFollowMeData
+import com.thelightphone.gospellibrary.data.ComeFollowMeSyncService
 import com.thelightphone.gospellibrary.data.ConferenceSyncService
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelSearchEngine
@@ -950,5 +952,116 @@ class GospelLibraryTest {
             """<div class="body-block"><section><header><p class="title-number">1.1</p><h2>God's Plan</h2></header><p>First paragraph.</p><ul><li><p>Bullet one</p></li></ul></section></div>"""
         )
         assertEquals(listOf("1.1 God's Plan", "First paragraph.", "• Bullet one"), parsed)
+    }
+
+    @Test
+    fun bundledComeFollowMeResolvesCurrentWeekAndAllScriptureLinks() {
+        val assetRoot = File("src/main/assets")
+        val assetProvider: (String) -> java.io.InputStream? = { path ->
+            val f = File(assetRoot, path)
+            if (f.isFile) f.inputStream() else null
+        }
+
+        ComeFollowMeData.ensureLoaded(assetProvider)
+        val weeks = ComeFollowMeData.getAllWeeks()
+        assertEquals(104, weeks.size, "Expected 104 bundled Come, Follow Me weeks (2026 + 2027)")
+        assertEquals(listOf(2026, 2027), ComeFollowMeData.getAvailableYears(weeks))
+        assertEquals(52, ComeFollowMeData.getWeeksForYear(2026, weeks).size)
+        assertEquals(52, ComeFollowMeData.getWeeksForYear(2027, weeks).size)
+
+        // Nov 29, 2026 (Sunday) -> Amos; Obadiah; Jonah
+        val nov29 = ComeFollowMeData.getWeekForDate("2026-11-29", weeks)
+        assertNotNull(nov29)
+        assertEquals("cfm/2026/48", nov29.id)
+        assertEquals("Amos; Obadiah; Jonah", nov29.reading)
+
+        // Nov 30, 2026 (Monday rollover) -> Micah; Nahum; Habakkuk; Zephaniah
+        val nov30 = ComeFollowMeData.getWeekForDate("2026-11-30", weeks)
+        assertNotNull(nov30)
+        assertEquals("cfm/2026/49", nov30.id)
+        assertTrue(nov30.reading.contains("Micah"))
+
+        // Cross-year week: Jan 1, 2027 -> first week of 2027 New Testament
+        val jan1_2027 = ComeFollowMeData.getWeekForDate("2027-01-01", weeks)
+        assertNotNull(jan1_2027)
+        assertEquals(2027, jan1_2027.year)
+        assertEquals(1, jan1_2027.weekNumber)
+
+        // Full lesson content opens cleanly in ReaderScreen & note grouping
+        val lesson = ComeFollowMeData.getWeekContent("cfm/2026/48")
+        assertNotNull(lesson)
+        assertEquals(ContentType.COME_FOLLOW_ME, lesson.type)
+        assertTrue(lesson.verses.size > 10, "Expected full lesson paragraphs")
+        assertEquals("cfm/2026/47", lesson.prevId)
+        assertEquals("cfm/2026/49", lesson.nextId)
+        val (bookLabel, chapLabel) = WordNoteUtils.deriveGospelBookAndChapter(lesson)
+        assertEquals("Come, Follow Me", bookLabel)
+        assertEquals("Amos; Obadiah; Jonah", chapLabel)
+
+        // Every parsed scripture link across all 104 weeks resolves to a real Standard Works chapter
+        var totalLinks = 0
+        for (week in weeks) {
+            val links = ComeFollowMeData.parseChapterLinks(week.reading)
+            for (link in links) {
+                totalLinks++
+                val parts = link.contentId.split("/")
+                assertEquals(4, parts.size, "Invalid link id ${link.contentId} for ${week.reading}")
+                val ch = StandardWorksData.getChapter(parts[1], parts[2], parts[3].toInt())
+                assertNotNull(ch, "Unresolved scripture link ${link.contentId} for ${week.reading}")
+            }
+        }
+        assertTrue(totalLinks >= 120, "Expected >= 120 parsed chapter links across 104 weeks, got $totalLinks")
+    }
+
+    @Test
+    fun comeFollowMeChapterLinksAndDateRangeEdgeCases() {
+        val amosLinks = ComeFollowMeData.parseChapterLinks("Amos; Obadiah; Jonah")
+        assertEquals(
+            listOf("scripture/ot/amos/1", "scripture/ot/obad/1", "scripture/ot/jonah/1"),
+            amosLinks.map { it.contentId },
+        )
+
+        val exodusLinks = ComeFollowMeData.parseChapterLinks("Exodus 19–20; 24; 31–34")
+        assertEquals(
+            listOf("Exodus 19–20", "Exodus 24", "Exodus 31–34"),
+            exodusLinks.map { it.label },
+        )
+        assertEquals(
+            listOf("scripture/ot/ex/19", "scripture/ot/ex/24", "scripture/ot/ex/31"),
+            exodusLinks.map { it.contentId },
+        )
+
+        val psalmsLinks = ComeFollowMeData.parseChapterLinks("Psalms 102–3; 110; 116–19; 127–28")
+        assertEquals(
+            listOf("Psalms 102–103", "Psalms 110", "Psalms 116–119", "Psalms 127–128"),
+            psalmsLinks.map { it.label },
+        )
+
+        val peterLinks = ComeFollowMeData.parseChapterLinks("1 and 2 Peter")
+        assertEquals(
+            listOf("scripture/nt/1-pet/1", "scripture/nt/2-pet/1"),
+            peterLinks.map { it.contentId },
+        )
+
+        val johnLinks = ComeFollowMeData.parseChapterLinks("1–3 John; Jude")
+        assertEquals(
+            listOf("scripture/nt/1-jn/1", "scripture/nt/2-jn/1", "scripture/nt/3-jn/1", "scripture/nt/jude/1"),
+            johnLinks.map { it.contentId },
+        )
+
+        val jsmLinks = ComeFollowMeData.parseChapterLinks("Joseph Smith—Matthew 1; Matthew 24–25")
+        assertEquals(
+            listOf("scripture/pgp/js-m/1", "scripture/nt/matt/24"),
+            jsmLinks.map { it.contentId },
+        )
+
+        val dcLinks = ComeFollowMeData.parseChapterLinks("Doctrine and Covenants 1")
+        assertEquals(listOf("scripture/dc/sections/1"), dcLinks.map { it.contentId })
+
+        assertTrue(ComeFollowMeData.parseChapterLinks("Easter").isEmpty())
+
+        assertEquals("2025-12-29" to "2026-01-04", ComeFollowMeSyncService.parseDateRange("December 29–January 4", 2026))
+        assertEquals("2026-11-23" to "2026-11-29", ComeFollowMeSyncService.parseDateRange("November 23–29", 2026))
+        assertEquals("2026-11-30" to "2026-12-06", ComeFollowMeSyncService.parseDateRange("November 30–December 6", 2026))
     }
 }
