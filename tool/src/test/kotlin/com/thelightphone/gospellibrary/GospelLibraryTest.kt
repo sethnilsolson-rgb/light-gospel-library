@@ -25,6 +25,7 @@ import com.thelightphone.gospellibrary.model.WordNoteUtils
 import com.thelightphone.gospellibrary.ui.GospelPageSlice
 import com.thelightphone.gospellibrary.ui.GospelReaderPage
 import com.thelightphone.gospellibrary.ui.GospelReaderPaginator
+import com.thelightphone.gospellibrary.ui.GospelTextAnchor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -1063,5 +1064,33 @@ class GospelLibraryTest {
         assertEquals("2025-12-29" to "2026-01-04", ComeFollowMeSyncService.parseDateRange("December 29–January 4", 2026))
         assertEquals("2026-11-23" to "2026-11-29", ComeFollowMeSyncService.parseDateRange("November 23–29", 2026))
         assertEquals("2026-11-30" to "2026-12-06", ComeFollowMeSyncService.parseDateRange("November 30–December 6", 2026))
+    }
+
+    @Test
+    fun gospelPaginatorExactAnchorPreservesSpotAcrossFullScreenToggles() {
+        val normalPages = listOf(
+            GospelReaderPage(0, listOf(GospelPageSlice(0, 1, true, "v1a", false, 0)), permilleStart = 0),
+            GospelReaderPage(1, listOf(GospelPageSlice(0, 1, false, "v1b", true, 110)), permilleStart = 200),
+            GospelReaderPage(2, listOf(GospelPageSlice(1, 2, true, "v2a", false, 0)), permilleStart = 450),
+            GospelReaderPage(3, listOf(GospelPageSlice(1, 2, false, "v2b", true, 85)), permilleStart = 600),
+            GospelReaderPage(4, listOf(GospelPageSlice(2, 3, true, "v3", true, 0)), permilleStart = 600),
+        )
+        val fullScreenPages = listOf(
+            GospelReaderPage(0, listOf(GospelPageSlice(0, 1, true, "v1", true, 0)), permilleStart = 0),
+            GospelReaderPage(1, listOf(GospelPageSlice(1, 2, true, "v2", true, 0)), permilleStart = 450),
+            GospelReaderPage(2, listOf(GospelPageSlice(2, 3, true, "v3", true, 0)), permilleStart = 600),
+        )
+
+        val anchor = normalPages[3].startAnchor()
+        assertEquals(GospelTextAnchor(sourceIndex = 1, charOffset = 85), anchor)
+
+        // Enter Full Screen -> page containing verse 2 char 85
+        assertEquals(1, GospelReaderPaginator.pageIndexForAnchor(fullScreenPages, anchor!!))
+        // Exit Full Screen -> returns to exact Normal Page 3 with zero drift
+        assertEquals(3, GospelReaderPaginator.pageIndexForAnchor(normalPages, anchor))
+        // Colliding permilleStart (600) still resolves Page 4 distinctly from Page 3
+        val page4Anchor = normalPages[4].startAnchor()!!
+        assertEquals(4, GospelReaderPaginator.pageIndexForAnchor(normalPages, page4Anchor))
+        assertEquals(2, GospelReaderPaginator.pageIndexForAnchor(fullScreenPages, page4Anchor))
     }
 }

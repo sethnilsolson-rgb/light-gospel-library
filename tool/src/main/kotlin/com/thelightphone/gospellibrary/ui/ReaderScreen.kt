@@ -574,8 +574,10 @@ class ReaderViewModel(
     }
 
     fun cycleFontSize(preservePermille: Int) {
-        currentScrollPermille = preservePermille.coerceIn(0, 1000)
-        _pendingScrollRestore.value = (++restoreToken) to currentScrollPermille
+        if (pageMode.value == ReaderPageMode.SCROLL) {
+            currentScrollPermille = preservePermille.coerceIn(0, 1000)
+            _pendingScrollRestore.value = (++restoreToken) to currentScrollPermille
+        }
         val next = when (fontSize.value) {
             ReaderFontSize.COMPACT -> ReaderFontSize.REGULAR
             ReaderFontSize.REGULAR -> ReaderFontSize.LARGE
@@ -689,6 +691,7 @@ class ReaderScreen(
         // Paged mode viewport measurement & pagination
         var pagedViewportSize by remember { mutableStateOf(IntSize.Zero) }
         var currentPageIdx by remember(chapter?.id, chapter?.langCode) { mutableIntStateOf(0) }
+        var pinnedAnchor by remember(chapter?.id, chapter?.langCode) { mutableStateOf<GospelTextAnchor?>(null) }
         var pagedAnchorPermille by remember(chapter?.id, chapter?.langCode) { mutableIntStateOf(0) }
 
         val sidePadDp = 1.5f.gridUnitsAsDp()
@@ -719,16 +722,30 @@ class ReaderScreen(
             }
         }
 
-        // Keep paged reading position anchored when pages recalculate (e.g. Full Screen / font size toggle)
-        LaunchedEffect(pages) {
+        // Keep paged reading position anchored to the exact (verse, charOffset) when pages recalculate
+        // (e.g. Full Screen 2-frame viewport resize or font size toggle) WITHOUT overwriting pinnedAnchor!
+        LaunchedEffect(pages, pageMode, chapter?.id) {
             if (pageMode == ReaderPageMode.PAGED && pages.isNotEmpty()) {
                 val pending = pendingScrollRestore
-                val target = pending?.second ?: pagedAnchorPermille
-                val mapped = GospelReaderPaginator.pageIndexForPermille(pages, target)
-                currentPageIdx = mapped.coerceIn(0, pages.lastIndex)
-                pagedAnchorPermille = pages[currentPageIdx].permilleStart
-                if (pending != null) {
+                val resolved = if (pending != null) {
+                    val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pending.second)
+                    pinnedAnchor = pages[mapped].startAnchor()
+                    pagedAnchorPermille = pages[mapped].permilleStart
                     viewModel.consumePendingScrollRestore()
+                    mapped
+                } else {
+                    val anchor = pinnedAnchor
+                    if (anchor != null) {
+                        GospelReaderPaginator.pageIndexForAnchor(pages, anchor)
+                    } else {
+                        val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pagedAnchorPermille)
+                        pinnedAnchor = pages[mapped].startAnchor()
+                        mapped
+                    }
+                }
+                currentPageIdx = resolved.coerceIn(0, pages.lastIndex)
+                chapter?.id?.let { id ->
+                    viewModel.onScrollPositionChanged(id, pages[currentPageIdx].permilleStart)
                 }
             }
         }
@@ -765,8 +782,12 @@ class ReaderScreen(
                 if (pages.isNotEmpty()) {
                     val mapped = GospelReaderPaginator.pageIndexForPermille(pages, targetPermille)
                     currentPageIdx = mapped.coerceIn(0, pages.lastIndex)
+                    pinnedAnchor = pages[currentPageIdx].startAnchor()
                     pagedAnchorPermille = pages[currentPageIdx].permilleStart
                     viewModel.consumePendingScrollRestore()
+                    chapter?.id?.let { id ->
+                        viewModel.onScrollPositionChanged(id, pages[currentPageIdx].permilleStart)
+                    }
                 }
             } else {
                 if (targetPermille <= 0) {
@@ -809,19 +830,14 @@ class ReaderScreen(
                 }
         }
 
-        // Track page position for Continue Reading and flip-back memory (Paged mode)
-        LaunchedEffect(currentPageIdx, pages, chapter?.id, pageMode) {
-            if (pageMode != ReaderPageMode.PAGED) return@LaunchedEffect
-            val renderedChapterId = chapter?.id ?: return@LaunchedEffect
-            val page = pages.getOrNull(currentPageIdx) ?: return@LaunchedEffect
-            pagedAnchorPermille = page.permilleStart
-            viewModel.onScrollPositionChanged(renderedChapterId, page.permilleStart)
-        }
-
         fun goNextPageOrChapter() {
             val ch = chapter ?: return
             if (pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() && currentPageIdx < pages.lastIndex) {
-                currentPageIdx += 1
+                val nextIdx = currentPageIdx + 1
+                currentPageIdx = nextIdx
+                pinnedAnchor = pages[nextIdx].startAnchor()
+                pagedAnchorPermille = pages[nextIdx].permilleStart
+                viewModel.onScrollPositionChanged(ch.id, pages[nextIdx].permilleStart)
             } else {
                 ch.nextId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
             }
@@ -830,7 +846,11 @@ class ReaderScreen(
         fun goPrevPageOrChapter() {
             val ch = chapter ?: return
             if (pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() && currentPageIdx > 0) {
-                currentPageIdx -= 1
+                val prevIdx = currentPageIdx - 1
+                currentPageIdx = prevIdx
+                pinnedAnchor = pages[prevIdx].startAnchor()
+                pagedAnchorPermille = pages[prevIdx].permilleStart
+                viewModel.onScrollPositionChanged(ch.id, pages[prevIdx].permilleStart)
             } else if (ch.prevId != null) {
                 val target = if (pageMode == ReaderPageMode.PAGED) 1000 else null
                 viewModel.loadContent(ch.prevId, explicitScrollPermille = target)
@@ -1197,9 +1217,12 @@ class ReaderScreen(
                                 scrollState = scrollState,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(start = sidePadDp)
+                                    .padding(
+                                        start = sidePadDp,
+                                        top = if (isFullScreen && !isSelectingNoteWords) 6.dp else 0.dp,
+                                    )
                             ) {
-                                Spacer(modifier = Modifier.height(if (isFullScreen && !isSelectingNoteWords) 18.dp else 12.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
 
                                 currentChapter.verses.forEachIndexed { idx, verse ->
                                     Row(

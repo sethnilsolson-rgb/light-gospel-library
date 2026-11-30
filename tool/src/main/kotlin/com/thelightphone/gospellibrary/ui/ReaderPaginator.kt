@@ -18,6 +18,11 @@ data class GospelPageSlice(
     val charOffsetInVerse: Int = 0,
 )
 
+data class GospelTextAnchor(
+    val sourceIndex: Int,
+    val charOffset: Int,
+)
+
 data class GospelReaderPage(
     val pageIndex: Int,
     val slices: List<GospelPageSlice>,
@@ -28,6 +33,9 @@ data class GospelReaderPage(
 
     val previewSnippet: String
         get() = slices.firstOrNull()?.text.orEmpty()
+
+    fun startAnchor(): GospelTextAnchor? =
+        slices.firstOrNull()?.let { GospelTextAnchor(it.sourceIndex, it.charOffsetInVerse) }
 }
 
 /**
@@ -176,6 +184,30 @@ object GospelReaderPaginator {
         var match = 0
         for (i in pages.indices) {
             if (pages[i].permilleStart <= permille) {
+                match = i
+            } else {
+                break
+            }
+        }
+        return match
+    }
+
+    /**
+     * Finds the exact page containing [anchor] (identified by verse index and character offset).
+     * Unlike coarse 0..1000 permille mapping, this stays exact to the character across Full-Screen
+     * toggles, two-frame viewport resizes, font size changes, and long chapters/handbook sections.
+     */
+    fun pageIndexForAnchor(pages: List<GospelReaderPage>, anchor: GospelTextAnchor): Int {
+        if (pages.isEmpty()) return 0
+        var match = 0
+        for (i in pages.indices) {
+            val first = pages[i].slices.firstOrNull() ?: continue
+            val cmp = if (first.sourceIndex != anchor.sourceIndex) {
+                first.sourceIndex.compareTo(anchor.sourceIndex)
+            } else {
+                first.charOffsetInVerse.compareTo(anchor.charOffset)
+            }
+            if (cmp <= 0) {
                 match = i
             } else {
                 break
