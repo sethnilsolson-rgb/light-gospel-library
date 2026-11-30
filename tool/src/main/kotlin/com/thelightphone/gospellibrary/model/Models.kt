@@ -315,3 +315,76 @@ enum class ReaderPageMode(val label: String, val chipLabel: String) {
             entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: SCROLL
     }
 }
+
+enum class HomeShortcutKind {
+    NONE,
+    VOLUME,
+    BOOK,
+    CONFERENCE,
+    HANDBOOK,
+    HYMN_BOOK,
+    CONTENT,
+}
+
+data class HomeShortcut(
+    val kind: HomeShortcutKind,
+    val targetId: String,
+    val title: String,
+    val subtitle: String? = null,
+) {
+    val isEmpty: Boolean
+        get() = kind == HomeShortcutKind.NONE || title.isBlank()
+
+    fun serialize(): String {
+        fun clean(s: String): String = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+        return listOf(
+            kind.name,
+            clean(targetId),
+            clean(title),
+            clean(subtitle.orEmpty()),
+        ).joinToString("\t")
+    }
+
+    companion object {
+        val EMPTY = HomeShortcut(
+            kind = HomeShortcutKind.NONE,
+            targetId = "",
+            title = "",
+            subtitle = null,
+        )
+
+        val DEFAULT_PRIMARY = HomeShortcut(
+            kind = HomeShortcutKind.VOLUME,
+            targetId = "bofm",
+            title = "Book of Mormon",
+            subtitle = null,
+        )
+
+        val DEFAULT_SECONDARY = HomeShortcut(
+            kind = HomeShortcutKind.HANDBOOK,
+            targetId = "all",
+            title = "General Handbook",
+            subtitle = null,
+        )
+
+        fun deserialize(raw: String?, fallback: HomeShortcut): HomeShortcut {
+            if (raw.isNullOrBlank()) return fallback
+            val parts = raw.split('\t')
+            if (parts.isEmpty()) return fallback
+            val kind = HomeShortcutKind.entries.firstOrNull {
+                it.name.equals(parts[0].trim(), ignoreCase = true)
+            } ?: return fallback
+            if (kind == HomeShortcutKind.NONE) return EMPTY
+            val targetId = parts.getOrNull(1)?.trim().orEmpty()
+            val title = parts.getOrNull(2)?.trim().orEmpty()
+            val subtitle = parts.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+            if (title.isBlank() || targetId.isBlank()) return fallback
+            return HomeShortcut(
+                kind = kind,
+                targetId = targetId,
+                title = title,
+                subtitle = subtitle,
+            )
+        }
+    }
+}

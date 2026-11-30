@@ -16,6 +16,7 @@ import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentVerse
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HandbookChapterItem
+import com.thelightphone.gospellibrary.model.HomeShortcut
 import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.gospellibrary.model.HymnItem
 import com.thelightphone.gospellibrary.model.ReaderFontSize
@@ -72,12 +73,20 @@ class GospelRepository(
     private val prefsLock = Any()
     private val userModifiedPageMode = AtomicBoolean(false)
     private val userModifiedFontSize = AtomicBoolean(false)
+    private val userModifiedShortcut1 = AtomicBoolean(false)
+    private val userModifiedShortcut2 = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
 
     private val _fontSize = MutableStateFlow(ReaderFontSize.REGULAR)
     val fontSize: StateFlow<ReaderFontSize> = _fontSize.asStateFlow()
+
+    private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
+    val homeShortcut1: StateFlow<HomeShortcut> = _homeShortcut1.asStateFlow()
+
+    private val _homeShortcut2 = MutableStateFlow(HomeShortcut.DEFAULT_SECONDARY)
+    val homeShortcut2: StateFlow<HomeShortcut> = _homeShortcut2.asStateFlow()
 
     private val _comeFollowMeWeeks = MutableStateFlow<List<ComeFollowMeWeek>>(emptyList())
     val comeFollowMeWeeks: StateFlow<List<ComeFollowMeWeek>> = _comeFollowMeWeeks.asStateFlow()
@@ -115,13 +124,19 @@ class GospelRepository(
                     val idx = line.indexOf('=')
                     if (idx > 0) {
                         val key = line.substring(0, idx).trim()
-                        val value = line.substring(idx + 1).trim()
+                        val value = line.substring(idx + 1)
                         when (key) {
                             "pageMode" -> if (!userModifiedPageMode.get()) {
-                                _pageMode.value = ReaderPageMode.fromName(value)
+                                _pageMode.value = ReaderPageMode.fromName(value.trim())
                             }
                             "fontSize" -> if (!userModifiedFontSize.get()) {
-                                _fontSize.value = ReaderFontSize.fromName(value)
+                                _fontSize.value = ReaderFontSize.fromName(value.trim())
+                            }
+                            "homeShortcut1" -> if (!userModifiedShortcut1.get()) {
+                                _homeShortcut1.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_PRIMARY)
+                            }
+                            "homeShortcut2" -> if (!userModifiedShortcut2.get()) {
+                                _homeShortcut2.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_SECONDARY)
                             }
                         }
                     }
@@ -130,31 +145,61 @@ class GospelRepository(
         }
     }
 
-    private fun saveReaderPrefsToDisk(mode: ReaderPageMode, size: ReaderFontSize) {
+    private fun saveReaderPrefsToDisk(
+        mode: ReaderPageMode,
+        size: ReaderFontSize,
+        shortcut1: HomeShortcut,
+        shortcut2: HomeShortcut,
+    ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
             runCatching {
                 file.parentFile?.mkdirs()
                 file.writeText(
-                    "pageMode=${mode.name}\nfontSize=${size.name}\n",
+                    buildString {
+                        append("pageMode=").append(mode.name).append('\n')
+                        append("fontSize=").append(size.name).append('\n')
+                        append("homeShortcut1=").append(shortcut1.serialize()).append('\n')
+                        append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
+                    },
                     Charsets.UTF_8,
                 )
             }
         }
     }
 
+    private fun persistCurrentPrefsAsync() {
+        val modeSnapshot = _pageMode.value
+        val sizeSnapshot = _fontSize.value
+        val s1Snapshot = _homeShortcut1.value
+        val s2Snapshot = _homeShortcut2.value
+        ioScope.launch { saveReaderPrefsToDisk(modeSnapshot, sizeSnapshot, s1Snapshot, s2Snapshot) }
+    }
+
     fun setPageMode(mode: ReaderPageMode) {
         userModifiedPageMode.set(true)
         _pageMode.value = mode
-        val sizeSnapshot = _fontSize.value
-        ioScope.launch { saveReaderPrefsToDisk(mode, sizeSnapshot) }
+        persistCurrentPrefsAsync()
     }
 
     fun setFontSize(size: ReaderFontSize) {
         userModifiedFontSize.set(true)
         _fontSize.value = size
-        val modeSnapshot = _pageMode.value
-        ioScope.launch { saveReaderPrefsToDisk(modeSnapshot, size) }
+        persistCurrentPrefsAsync()
+    }
+
+    fun setHomeShortcut(slot: Int, shortcut: HomeShortcut) {
+        when (slot) {
+            1 -> {
+                userModifiedShortcut1.set(true)
+                _homeShortcut1.value = shortcut
+            }
+            2 -> {
+                userModifiedShortcut2.set(true)
+                _homeShortcut2.value = shortcut
+            }
+        }
+        persistCurrentPrefsAsync()
     }
 
     val bookmarks: Flow<List<BookmarkEntity>> = database.bookmarkDao().getAllBookmarks()

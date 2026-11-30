@@ -24,6 +24,7 @@ import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.model.GospelLanguage
+import com.thelightphone.gospellibrary.model.HomeShortcut
 import com.thelightphone.gospellibrary.model.ReaderPageMode
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -62,6 +63,8 @@ class SettingsViewModel(
     val activeLanguageCode: StateFlow<String> = _activeLanguageCode.asStateFlow()
 
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
+    val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
+    val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
 
     private val _busyKey = MutableStateFlow<String?>(null)
     val busyKey: StateFlow<String?> = _busyKey.asStateFlow()
@@ -230,6 +233,8 @@ class SettingsScreen(
         val downloadedLanguages by viewModel.downloadedLanguages.collectAsState()
         val activeLanguageCode by viewModel.activeLanguageCode.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
+        val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
+        val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
         val busyKey by viewModel.busyKey.collectAsState()
         val progressText by viewModel.progressText.collectAsState()
         val errorText by viewModel.errorText.collectAsState()
@@ -365,6 +370,65 @@ class SettingsScreen(
                                 onClick = { viewModel.togglePageMode() }
                             )
                         }
+
+                        // HOME SHORTCUTS (Customizable rows on Home screen)
+                        LightText(
+                            text = "HOME SHORTCUTS",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+
+                        listOf(1 to homeShortcut1, 2 to homeShortcut2).forEach { (slot, shortcut) ->
+                            val shortcutTitle = if (shortcut.isEmpty) "Hidden" else shortcut.title
+                            val shortcutSub = if (shortcut.isEmpty) {
+                                "Tap to pin any book, talk, hymn, or handbook section"
+                            } else {
+                                shortcut.subtitle ?: "Tap to change · or long-press on Home"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = rightPad, bottom = 10.dp)
+                                    .border(
+                                        width = 1.dp,
+                                        color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                        shape = RoundedCornerShape(4.dp)
+                                    )
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            HomeShortcutPickerScreen(act, slot = slot)
+                                        })
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    LightText(
+                                        text = "Shortcut $slot: $shortcutTitle",
+                                        variant = LightTextVariant.Subheading
+                                    )
+                                    LightText(
+                                        text = shortcutSub,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                SettingsActionPill(
+                                    label = "Edit",
+                                    highlighted = false,
+                                    onClick = {
+                                        navigateTo(screenFactory = { act ->
+                                            HomeShortcutPickerScreen(act, slot = slot)
+                                        })
+                                    }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         // 2. ENGLISH STUDY DICTIONARY (Webster's 1828)
                         LightText(
