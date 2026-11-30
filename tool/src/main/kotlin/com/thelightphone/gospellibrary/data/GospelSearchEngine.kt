@@ -1,6 +1,7 @@
 package com.thelightphone.gospellibrary.data
 
 import com.thelightphone.gospellibrary.db.ConferenceTalkEntity
+import com.thelightphone.gospellibrary.model.HandbookChapterItem
 import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.gospellibrary.model.HymnItem
 import com.thelightphone.gospellibrary.model.ScriptureBook
@@ -22,6 +23,7 @@ enum class SearchScope(val label: String) {
     PGP("PGP"),
     CONFERENCE("Conf."),
     HYMNS("Hymns"),
+    HANDBOOK("Handbook"),
 }
 
 enum class SearchMatchKind(val badge: String) {
@@ -696,11 +698,13 @@ object GospelSearchEngine {
         assetStreamProvider: ((String) -> InputStream?)?,
         conferenceTalks: List<ConferenceTalkEntity>,
         hymns: List<HymnItem> = emptyList(),
+        handbookChapters: List<HandbookChapterItem> = emptyList(),
         isCancelled: () -> Boolean = { false },
     ): GospelSearchResponse {
         val query = rawQuery.trim()
         val hymnNumJump = parseHymnNumberQuery(query)
-        if (query.length < 2 && hymnNumJump == null) {
+        val handbookSecJump = parseHandbookSectionQuery(query)
+        if (query.length < 2 && hymnNumJump == null && handbookSecJump == null) {
             return GospelSearchResponse(query = query, matchedTopics = emptyList(), results = emptyList())
         }
 
@@ -786,6 +790,31 @@ object GospelSearchEngine {
             }
         }
 
+        // 1c. Direct General Handbook Chapter/Section Jump (e.g. "38.6", "handbook 38")
+        if (handbookSecJump != null && (scope == SearchScope.ALL || scope == SearchScope.HANDBOOK) && handbookChapters.isNotEmpty()) {
+            val (chNum, sectionPrefix) = handbookSecJump
+            handbookChapters.firstOrNull { it.number == chNum }?.let { ch ->
+                val matchIdx = if (sectionPrefix != null) {
+                    ch.paragraphs.indexOfFirst { it.startsWith("$sectionPrefix ") || it == sectionPrefix }
+                } else 0
+                val safeIdx = matchIdx.coerceAtLeast(0)
+                val permille = if (ch.paragraphs.size > 1 && safeIdx > 0) {
+                    ((safeIdx.toFloat() / ch.paragraphs.size.toFloat()) * 1000f).toInt().coerceIn(0, 960)
+                } else 0
+                allResults.add(
+                    GospelSearchResult(
+                        contentId = ch.id,
+                        title = if (sectionPrefix != null) "Handbook $sectionPrefix" else "Handbook ${ch.label}",
+                        subtitle = "General Handbook • ${ch.label}",
+                        snippet = ch.paragraphs.getOrNull(safeIdx)?.take(160) ?: ch.label,
+                        matchKind = SearchMatchKind.REFERENCE,
+                        scrollPermille = permille,
+                        score = 955f,
+                    )
+                )
+            }
+        }
+
         // 2. Search Standard Works (streaming JSON so memory stays tiny)
         val volumesToSearch = when (scope) {
             SearchScope.ALL -> listOf("bofm", "nt", "dc", "pgp", "ot")
@@ -794,7 +823,7 @@ object GospelSearchEngine {
             SearchScope.OT -> listOf("ot")
             SearchScope.DC -> listOf("dc")
             SearchScope.PGP -> listOf("pgp")
-            SearchScope.CONFERENCE, SearchScope.HYMNS -> emptyList()
+            SearchScope.CONFERENCE, SearchScope.HYMNS, SearchScope.HANDBOOK -> emptyList()
         }
 
         val exactPhraseRegex = if (queryLower.length >= 2) buildWordBoundaryRegex(queryLower) else null
@@ -844,6 +873,19 @@ object GospelSearchEngine {
         if ((scope == SearchScope.ALL || scope == SearchScope.HYMNS) && hymns.isNotEmpty() && !isCancelled()) {
             searchHymns(
                 hymns = hymns,
+                queryLower = queryLower,
+                exactPhraseRegex = exactPhraseRegex,
+                meaningfulTokens = meaningfulTokens,
+                queryStems = queryStems,
+                directOut = directCandidates,
+                isCancelled = isCancelled,
+            )
+        }
+
+        // 5. Search General Handbook (Chapters 0-38 + Recent Updates)
+        if ((scope == SearchScope.ALL || scope == SearchScope.HANDBOOK) && handbookChapters.isNotEmpty() && !isCancelled()) {
+            searchHandbook(
+                chapters = handbookChapters,
                 queryLower = queryLower,
                 exactPhraseRegex = exactPhraseRegex,
                 meaningfulTokens = meaningfulTokens,
@@ -1662,6 +1704,120 @@ object GospelSearchEngine {
                         snippet = bestSnippet,
                         matchKind = bestKind,
                         scrollPermille = 0,
+                        score = bestScore,
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parseHandbookSectionQuery(query: String): Pair<Int, String?>? {
+        val trimmed = query.trim()
+        val secMatch = Regex("""^(?:handbook\s+)?(\d{1,2})\.(\d{1,2}(?:\.\d{1,2})?)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(trimmed)
+        if (secMatch != null) {
+            val ch = secMatch.groupValues[1].toIntOrNull()?.takeIf { it in 0..38 } ?: return null
+            return ch to "${secMatch.groupValues[1]}.${secMatch.groupValues[2]}"
+        }
+        val chMatch = Regex("""^handbook\s+(?:ch(?:apter)?\.?\s+)?(\d{1,2})$""", RegexOption.IGNORE_CASE)
+            .matchEntire(trimmed)
+        if (chMatch != null) {
+            val ch = chMatch.groupValues[1].toIntOrNull()?.takeIf { it in 0..38 } ?: return null
+            return ch to null
+        }
+        return null
+    }
+
+    private fun searchHandbook(
+        chapters: List<HandbookChapterItem>,
+        queryLower: String,
+        exactPhraseRegex: Regex?,
+        meaningfulTokens: List<String>,
+        queryStems: List<String>,
+        directOut: MutableList<GospelSearchResult>,
+        isCancelled: () -> Boolean,
+    ) {
+        if (meaningfulTokens.isEmpty()) return
+        val hasPhraseQuery = meaningfulTokens.size >= 2
+        val minRequired = when {
+            meaningfulTokens.size <= 1 -> 1
+            meaningfulTokens.size == 2 -> 2
+            else -> max(2, (meaningfulTokens.size * 0.6f).toInt())
+        }
+
+        for (ch in chapters) {
+            if (isCancelled()) break
+            val titleLower = ch.label.lowercase(Locale.US)
+            val titleExact = containsWholeTerm(titleLower, queryLower, exactPhraseRegex)
+            val titleWords = tokenize(titleLower)
+            val titleStems = titleWords.mapTo(HashSet()) { stemWord(it) }
+            val titleHits = meaningfulTokens.count { tok ->
+                val st = stemWord(tok)
+                tok in titleWords || (st.length >= 3 && st in titleStems)
+            }
+
+            var bestScore = 0f
+            var bestKind = SearchMatchKind.WORDS
+            var bestSnippet = ch.paragraphs.firstOrNull()?.take(160) ?: ch.label
+            var bestParaIdx = 0
+
+            if (titleExact || titleHits >= minRequired) {
+                bestScore = (if (titleExact) 138f else 86f) + titleHits * 11f
+                bestKind = if (titleExact && hasPhraseQuery) SearchMatchKind.EXACT else SearchMatchKind.WORDS
+            }
+
+            ch.paragraphs.forEachIndexed { idx, para ->
+                val pLower = para.lowercase(Locale.US)
+                val exactHit = containsWholeTerm(pLower, queryLower, exactPhraseRegex)
+                var quickHit = exactHit
+                if (!quickHit) {
+                    for (tok in meaningfulTokens) {
+                        if (tok.length >= 2 && pLower.contains(tok)) {
+                            quickHit = true
+                            break
+                        }
+                    }
+                }
+                if (!quickHit) {
+                    for (st in queryStems) {
+                        if (st.length >= 3 && pLower.contains(st)) {
+                            quickHit = true
+                            break
+                        }
+                    }
+                }
+                if (!quickHit) return@forEachIndexed
+
+                val pWords = tokenize(pLower)
+                val pStems = pWords.mapTo(HashSet(pWords.size)) { stemWord(it) }
+                val hits = meaningfulTokens.count { tok ->
+                    val st = stemWord(tok)
+                    tok in pWords || (st.length >= 3 && st in pStems)
+                }
+                if (exactHit || hits >= minRequired) {
+                    val coverage = hits.toFloat() / max(1, meaningfulTokens.size).toFloat()
+                    val sc = (if (exactHit) 114f else 0f) + coverage * 60f + hits * 8f + titleHits * 12f
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestKind = if (exactHit && hasPhraseQuery) SearchMatchKind.EXACT else SearchMatchKind.WORDS
+                        bestSnippet = buildSnippet(para, if (exactHit) queryLower else meaningfulTokens.first())
+                        bestParaIdx = idx
+                    }
+                }
+            }
+
+            if (bestScore > 0f) {
+                val permille = if (ch.paragraphs.size > 1 && bestParaIdx > 0) {
+                    ((bestParaIdx.toFloat() / ch.paragraphs.size.toFloat()) * 1000f).toInt().coerceIn(0, 960)
+                } else 0
+                directOut.add(
+                    GospelSearchResult(
+                        contentId = ch.id,
+                        title = ch.label,
+                        subtitle = "General Handbook",
+                        snippet = bestSnippet,
+                        matchKind = bestKind,
+                        scrollPermille = permille,
                         score = bestScore,
                     )
                 )

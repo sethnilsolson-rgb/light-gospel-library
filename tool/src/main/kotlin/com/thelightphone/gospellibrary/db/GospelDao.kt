@@ -185,3 +185,15 @@ interface NoteDao {
     @Delete
     suspend fun deleteNote(note: NoteEntity)
 }
+
+@Dao
+interface HandbookDao {
+    @Query("SELECT * FROM synced_handbook_chapters ORDER BY orderIndex ASC")
+    fun getAllSyncedChapters(): Flow<List<SyncedHandbookChapterEntity>>
+
+    @Query("SELECT * FROM synced_handbook_chapters ORDER BY orderIndex ASC")
+    suspend fun getAllSyncedChaptersSync(): List<SyncedHandbookChapterEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertChapters(chapters: List<SyncedHandbookChapterEntity>)
+}

@@ -145,3 +145,17 @@ data class NoteEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "synced_handbook_chapters")
+data class SyncedHandbookChapterEntity(
+    @PrimaryKey
+    val id: String,
+    val slug: String,
+    val uri: String,
+    val orderIndex: Int,
+    val number: Int,
+    val title: String,
+    val label: String,
+    val paragraphsEncoded: String,
+    val updatedAt: Long = System.currentTimeMillis(),
+)

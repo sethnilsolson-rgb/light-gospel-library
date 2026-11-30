@@ -4,7 +4,19 @@ enum class ContentType {
     SCRIPTURE,
     GENERAL_CONFERENCE,
     HYMN,
+    HANDBOOK,
 }
+
+data class HandbookChapterItem(
+    val id: String,
+    val slug: String,
+    val uri: String,
+    val order: Int,
+    val number: Int,
+    val title: String,
+    val label: String,
+    val paragraphs: List<String>,
+)
 
 enum class HymnBook(
     val id: String,

@@ -182,6 +182,7 @@ class SearchScreen(
                     GospelDatabase.MIGRATION_3_4,
                     GospelDatabase.MIGRATION_4_5,
                     GospelDatabase.MIGRATION_5_6,
+                    GospelDatabase.MIGRATION_6_7,
                 )
                 fallbackToDestructiveMigration()
             }

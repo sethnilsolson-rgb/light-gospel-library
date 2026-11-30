@@ -6,6 +6,7 @@ import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
+import com.thelightphone.gospellibrary.db.SyncedHandbookChapterEntity
 import com.thelightphone.gospellibrary.db.SyncedHymnEntity
 import com.thelightphone.gospellibrary.model.ConferencePeriod
 import com.thelightphone.gospellibrary.model.ConferenceSessionGroup
@@ -13,6 +14,7 @@ import com.thelightphone.gospellibrary.model.ConferenceTalk
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentVerse
 import com.thelightphone.gospellibrary.model.GospelLanguage
+import com.thelightphone.gospellibrary.model.HandbookChapterItem
 import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.gospellibrary.model.HymnItem
 import com.thelightphone.gospellibrary.model.ReaderFontSize
@@ -50,6 +52,11 @@ data class HymnSyncStatus(
     val downloadedCount: Int,
 )
 
+data class HandbookSyncStatus(
+    val message: String,
+    val updatedCount: Int,
+)
+
 class GospelRepository(
     private val database: GospelDatabase,
     var assetStreamProvider: ((String) -> InputStream?)? = null,
@@ -70,6 +77,7 @@ class GospelRepository(
         ioScope.launch {
             GeneralConferenceData.ensureBundledLoaded(assetStreamProvider)
             HymnsData.ensureBundledLoaded(assetStreamProvider)
+            HandbookData.ensureBundledLoaded(assetStreamProvider)
             loadReaderPrefsFromDisk()
         }
     }
@@ -143,6 +151,8 @@ class GospelRepository(
     val lastRead: Flow<LastReadEntity?> = database.lastReadDao().getLastRead()
     val conferenceTalks: Flow<List<ConferenceTalkEntity>> = database.conferenceTalkDao().getAllTalks()
     val syncedHymns: Flow<List<SyncedHymnEntity>> = database.hymnDao().getAllSyncedHymns()
+    val syncedHandbookChapters: Flow<List<SyncedHandbookChapterEntity>> =
+        database.handbookDao().getAllSyncedChapters()
     val downloadedLanguages: Flow<List<DownloadedLanguageEntity>> =
         database.languageDao().getDownloadedLanguages()
 
@@ -156,6 +166,10 @@ class GospelRepository(
 
     fun ensureHymnsLoaded() {
         HymnsData.ensureBundledLoaded(assetStreamProvider)
+    }
+
+    fun ensureHandbookLoaded() {
+        HandbookData.ensureBundledLoaded(assetStreamProvider)
     }
 
     fun isChapterBookmarked(contentId: String): Flow<Boolean> =
@@ -565,6 +579,38 @@ class GospelRepository(
         )
     }
 
+    suspend fun getHandbookChapters(): List<HandbookChapterItem> = withContext(Dispatchers.IO) {
+        ensureHandbookLoaded()
+        val synced = database.handbookDao().getAllSyncedChaptersSync()
+        HandbookData.getChapters(synced)
+    }
+
+    suspend fun syncHandbookUpdates(): HandbookSyncStatus = withContext(Dispatchers.IO) {
+        ensureHandbookLoaded()
+        val currentSynced = database.handbookDao().getAllSyncedChaptersSync()
+        val existing = HandbookData.getChapters(currentSynced)
+        val result = HandbookSyncService.fetchHandbookUpdates(existing)
+        if (result.updatedChapters.isNotEmpty()) {
+            database.handbookDao().insertChapters(result.updatedChapters)
+            val n = result.updatedChapters.size
+            val total = HandbookData.getChapters(database.handbookDao().getAllSyncedChaptersSync()).size
+            return@withContext HandbookSyncStatus(
+                message = "Updated $n ${if (n == 1) "chapter" else "chapters"} ($total total)",
+                updatedCount = n,
+            )
+        }
+        if (result.hadNetworkError) {
+            return@withContext HandbookSyncStatus(
+                message = "Unable to connect. Check internet and try again.",
+                updatedCount = 0,
+            )
+        }
+        HandbookSyncStatus(
+            message = "Up to date (${existing.size} chapters)",
+            updatedCount = 0,
+        )
+    }
+
     suspend fun getConferencePeriods(langCode: String = GospelLanguage.ENG.code): List<ConferencePeriod> =
         withContext(Dispatchers.IO) {
             ensureConferenceAssetLoaded()
@@ -749,6 +795,11 @@ class GospelRepository(
                 val synced = database.hymnDao().getAllSyncedHymnsSync()
                 HymnsData.getHymnContent(contentId, synced)
             }
+            contentId.startsWith("handbook/") -> {
+                ensureHandbookLoaded()
+                val synced = database.handbookDao().getAllSyncedChaptersSync()
+                HandbookData.getChapterContent(contentId, synced)
+            }
             else -> null
         }
     }
@@ -760,6 +811,7 @@ class GospelRepository(
     ): GospelSearchResponse = withContext(Dispatchers.IO) {
         ensureConferenceAssetLoaded()
         ensureHymnsLoaded()
+        ensureHandbookLoaded()
         val dbTalks = database.conferenceTalkDao().getAllTalksSync()
         val mergedById = LinkedHashMap<String, ConferenceTalkEntity>()
         GeneralConferenceData.getBundledTalkEntities().forEach { mergedById[it.talkId] = it }
@@ -770,12 +822,16 @@ class GospelRepository(
         val syncedHymns = database.hymnDao().getAllSyncedHymnsSync()
         val allHymns = HymnsData.getAllMergedHymns(syncedHymns)
 
+        val syncedHandbook = database.handbookDao().getAllSyncedChaptersSync()
+        val allHandbook = HandbookData.getChapters(syncedHandbook)
+
         GospelSearchEngine.search(
             rawQuery = query,
             scope = scope,
             assetStreamProvider = assetStreamProvider,
             conferenceTalks = mergedById.values.toList(),
             hymns = allHymns,
+            handbookChapters = allHandbook,
             isCancelled = isCancelled,
         )
     }
@@ -801,6 +857,7 @@ class GospelRepository(
                     ioScope.launch {
                         ensureConferenceAssetLoaded()
                         ensureHymnsLoaded()
+                        ensureHandbookLoaded()
                     }
                 }
                 if (filesDir != null) {

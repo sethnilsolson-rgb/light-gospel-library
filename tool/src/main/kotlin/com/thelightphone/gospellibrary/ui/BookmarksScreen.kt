@@ -47,7 +47,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
-import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -62,12 +61,16 @@ import java.util.Locale
 
 private sealed class BookmarksHubPage {
     data object Root : BookmarksHubPage()
-    data object NotesBooks : BookmarksHubPage()
-    data class NotesChapters(val bookTitle: String) : BookmarksHubPage()
-    data class NotesChapterDetail(
-        val bookTitle: String,
-        val contentId: String,
-        val chapterTitle: String,
+    data object NotesVolumes : BookmarksHubPage()
+    data class NotesBooks(
+        val volumeKey: String,
+        val volumeTitle: String,
+    ) : BookmarksHubPage()
+    data class NotesList(
+        val volumeKey: String,
+        val volumeTitle: String,
+        val bookKey: String?,
+        val title: String,
     ) : BookmarksHubPage()
 }
 
@@ -109,16 +112,12 @@ class BookmarksViewModel(
     fun updateNoteText(note: NoteEntity, newText: String) {
         val trimmed = newText.trim()
         viewModelScope.launch {
-            if (trimmed.isEmpty()) {
-                repository.deleteNote(note)
-            } else {
-                repository.saveNote(
-                    note.copy(
-                        noteText = trimmed,
-                        updatedAt = System.currentTimeMillis(),
-                    )
+            repository.saveNote(
+                note.copy(
+                    noteText = trimmed,
+                    updatedAt = System.currentTimeMillis(),
                 )
-            }
+            )
         }
     }
 
@@ -146,6 +145,7 @@ class BookmarksScreen(
                     GospelDatabase.MIGRATION_3_4,
                     GospelDatabase.MIGRATION_4_5,
                     GospelDatabase.MIGRATION_5_6,
+                    GospelDatabase.MIGRATION_6_7,
                 )
                 fallbackToDestructiveMigration()
             }
@@ -171,8 +171,8 @@ class BookmarksScreen(
         var page by remember { mutableStateOf<BookmarksHubPage>(BookmarksHubPage.Root) }
         var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
 
-        val bookGroups = remember(notes) {
-            WordNoteUtils.groupNotesByBookAndChapter(notes)
+        val volumeGroups = remember(notes) {
+            WordNoteUtils.groupNotesByVolumeAndBook(notes)
         }
 
         fun navigateUp() {
@@ -181,9 +181,15 @@ class BookmarksScreen(
                     goBack()
                     cur
                 }
-                is BookmarksHubPage.NotesBooks -> BookmarksHubPage.Root
-                is BookmarksHubPage.NotesChapters -> BookmarksHubPage.NotesBooks
-                is BookmarksHubPage.NotesChapterDetail -> BookmarksHubPage.NotesChapters(cur.bookTitle)
+                is BookmarksHubPage.NotesVolumes -> BookmarksHubPage.Root
+                is BookmarksHubPage.NotesBooks -> BookmarksHubPage.NotesVolumes
+                is BookmarksHubPage.NotesList -> {
+                    if (cur.bookKey == null) {
+                        BookmarksHubPage.NotesVolumes
+                    } else {
+                        BookmarksHubPage.NotesBooks(cur.volumeKey, cur.volumeTitle)
+                    }
+                }
             }
         }
 
@@ -230,9 +236,9 @@ class BookmarksScreen(
                 Column(modifier = Modifier.fillMaxSize()) {
                     val topTitle = when (val cur = page) {
                         is BookmarksHubPage.Root -> "Bookmarks & Notes"
-                        is BookmarksHubPage.NotesBooks -> "Notes"
-                        is BookmarksHubPage.NotesChapters -> cur.bookTitle
-                        is BookmarksHubPage.NotesChapterDetail -> cur.chapterTitle
+                        is BookmarksHubPage.NotesVolumes -> "Notes"
+                        is BookmarksHubPage.NotesBooks -> cur.volumeTitle
+                        is BookmarksHubPage.NotesList -> cur.title
                     }
 
                     BatteryTopBar(
@@ -264,7 +270,7 @@ class BookmarksScreen(
                                             color = colors.content.copy(alpha = 0.45f),
                                             shape = RoundedCornerShape(4.dp),
                                         )
-                                        .lightClickable { page = BookmarksHubPage.NotesBooks }
+                                        .lightClickable { page = BookmarksHubPage.NotesVolumes }
                                         .padding(horizontal = 12.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -274,9 +280,9 @@ class BookmarksScreen(
                                             variant = LightTextVariant.Subheading,
                                         )
                                         val noteSub = when {
-                                            notes.isEmpty() -> "Hold any word while reading to add a note"
-                                            bookGroups.size == 1 -> "1 book • Tap to browse"
-                                            else -> "${bookGroups.size} books • Tap to browse"
+                                            notes.isEmpty() -> "Hold any word while reading to underline or add a note"
+                                            volumeGroups.size == 1 -> "${volumeGroups.first().volumeTitle} • Tap to browse"
+                                            else -> "${volumeGroups.size} volumes • Tap to browse"
                                         }
                                         LightText(
                                             text = noteSub,
@@ -360,8 +366,8 @@ class BookmarksScreen(
                             }
                         }
 
-                        is BookmarksHubPage.NotesBooks -> {
-                            if (bookGroups.isEmpty()) {
+                        is BookmarksHubPage.NotesVolumes -> {
+                            if (volumeGroups.isEmpty()) {
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -376,7 +382,7 @@ class BookmarksScreen(
                                             modifier = Modifier.padding(bottom = 8.dp)
                                         )
                                         LightText(
-                                            text = "Hold on any word while reading, tap Add Note, select words to underline, and write your thought.",
+                                            text = "Hold on any word while reading, tap Add Note, select words to underline, and write a thought (or tap Done to keep just the underline).",
                                             variant = LightTextVariant.Detail,
                                             lighten = true
                                         )
@@ -390,25 +396,42 @@ class BookmarksScreen(
                                         .padding(start = sidePad)
                                 ) {
                                     Spacer(modifier = Modifier.height(8.dp))
-                                    bookGroups.forEach { book ->
+                                    volumeGroups.forEach { volume ->
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(end = sidePad, top = 12.dp, bottom = 12.dp)
                                                 .lightClickable {
-                                                    page = BookmarksHubPage.NotesChapters(book.bookTitle)
+                                                    page = if (volume.isSingleBook) {
+                                                        BookmarksHubPage.NotesList(
+                                                            volumeKey = volume.volumeKey,
+                                                            volumeTitle = volume.volumeTitle,
+                                                            bookKey = null,
+                                                            title = volume.volumeTitle,
+                                                        )
+                                                    } else {
+                                                        BookmarksHubPage.NotesBooks(
+                                                            volumeKey = volume.volumeKey,
+                                                            volumeTitle = volume.volumeTitle,
+                                                        )
+                                                    }
                                                 },
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 LightText(
-                                                    text = book.bookTitle,
+                                                    text = volume.volumeTitle,
                                                     variant = LightTextVariant.Subheading,
                                                 )
-                                                val nLabel = if (book.totalNoteCount == 1) "1 note" else "${book.totalNoteCount} notes"
-                                                val cLabel = if (book.chapters.size == 1) "1 chapter" else "${book.chapters.size} chapters"
+                                                val nLabel = if (volume.totalNoteCount == 1) "1 note" else "${volume.totalNoteCount} notes"
+                                                val detail = if (volume.isSingleBook) {
+                                                    nLabel
+                                                } else {
+                                                    val bLabel = if (volume.books.size == 1) "1 book" else "${volume.books.size} books"
+                                                    "$nLabel • $bLabel"
+                                                }
                                                 LightText(
-                                                    text = "$nLabel • $cLabel",
+                                                    text = detail,
                                                     variant = LightTextVariant.Detail,
                                                     lighten = true,
                                                     modifier = Modifier.padding(top = 2.dp),
@@ -427,10 +450,10 @@ class BookmarksScreen(
                             }
                         }
 
-                        is BookmarksHubPage.NotesChapters -> {
-                            val selectedBook = bookGroups.firstOrNull { it.bookTitle == cur.bookTitle }
-                            if (selectedBook == null) {
-                                page = BookmarksHubPage.NotesBooks
+                        is BookmarksHubPage.NotesBooks -> {
+                            val selectedVolume = volumeGroups.firstOrNull { it.volumeKey == cur.volumeKey }
+                            if (selectedVolume == null) {
+                                page = BookmarksHubPage.NotesVolumes
                             } else {
                                 LightScrollView(
                                     modifier = Modifier
@@ -439,26 +462,27 @@ class BookmarksScreen(
                                         .padding(start = sidePad)
                                 ) {
                                     Spacer(modifier = Modifier.height(8.dp))
-                                    selectedBook.chapters.forEach { chap ->
+                                    selectedVolume.books.forEach { book ->
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(end = sidePad, top = 12.dp, bottom = 12.dp)
                                                 .lightClickable {
-                                                    page = BookmarksHubPage.NotesChapterDetail(
-                                                        bookTitle = selectedBook.bookTitle,
-                                                        contentId = chap.contentId,
-                                                        chapterTitle = chap.chapterTitle,
+                                                    page = BookmarksHubPage.NotesList(
+                                                        volumeKey = selectedVolume.volumeKey,
+                                                        volumeTitle = selectedVolume.volumeTitle,
+                                                        bookKey = book.bookKey,
+                                                        title = book.bookTitle,
                                                     )
                                                 },
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 LightText(
-                                                    text = chap.chapterTitle,
+                                                    text = book.bookTitle,
                                                     variant = LightTextVariant.Subheading,
                                                 )
-                                                val nLabel = if (chap.notes.size == 1) "1 note" else "${chap.notes.size} notes"
+                                                val nLabel = if (book.notes.size == 1) "1 note" else "${book.notes.size} notes"
                                                 LightText(
                                                     text = nLabel,
                                                     variant = LightTextVariant.Detail,
@@ -479,16 +503,20 @@ class BookmarksScreen(
                             }
                         }
 
-                        is BookmarksHubPage.NotesChapterDetail -> {
-                            val chapterNotes = bookGroups
-                                .firstOrNull { it.bookTitle == cur.bookTitle }
-                                ?.chapters
-                                ?.firstOrNull { it.contentId == cur.contentId }
-                                ?.notes
-                                .orEmpty()
+                        is BookmarksHubPage.NotesList -> {
+                            val selectedVolume = volumeGroups.firstOrNull { it.volumeKey == cur.volumeKey }
+                            val displayNotes = when {
+                                selectedVolume == null -> emptyList()
+                                cur.bookKey == null -> selectedVolume.allNotes
+                                else -> selectedVolume.books.firstOrNull { it.bookKey == cur.bookKey }?.notes.orEmpty()
+                            }
 
-                            if (chapterNotes.isEmpty()) {
-                                page = BookmarksHubPage.NotesChapters(cur.bookTitle)
+                            if (displayNotes.isEmpty()) {
+                                page = if (cur.bookKey == null) {
+                                    BookmarksHubPage.NotesVolumes
+                                } else {
+                                    BookmarksHubPage.NotesBooks(cur.volumeKey, cur.volumeTitle)
+                                }
                             } else {
                                 LightScrollView(
                                     modifier = Modifier
@@ -497,12 +525,21 @@ class BookmarksScreen(
                                         .padding(start = sidePad)
                                 ) {
                                     Spacer(modifier = Modifier.height(8.dp))
-                                    chapterNotes.forEachIndexed { idx, note ->
+                                    displayNotes.forEachIndexed { idx, note ->
+                                        val hasNoteText = note.noteText.isNotBlank()
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(end = sidePad, top = 10.dp, bottom = 10.dp),
                                         ) {
+                                            if (note.chapterTitle.isNotBlank()) {
+                                                LightText(
+                                                    text = note.chapterTitle,
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    modifier = Modifier.padding(bottom = 3.dp),
+                                                )
+                                            }
                                             if (note.quotedText.isNotBlank()) {
                                                 val quoteStyle = noteScaledTextStyle(
                                                     LightThemeTokens.typography.detail,
@@ -515,14 +552,26 @@ class BookmarksScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
-                                            LightText(
-                                                text = note.noteText,
-                                                variant = LightTextVariant.Paragraph,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(top = 5.dp)
-                                                    .lightClickable { editingNote = note },
-                                            )
+                                            if (hasNoteText) {
+                                                LightText(
+                                                    text = note.noteText,
+                                                    variant = LightTextVariant.Paragraph,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 5.dp)
+                                                        .lightClickable { editingNote = note },
+                                                )
+                                            } else {
+                                                LightText(
+                                                    text = "Underlined (tap to add note)",
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 5.dp)
+                                                        .lightClickable { editingNote = note },
+                                                )
+                                            }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -549,7 +598,7 @@ class BookmarksScreen(
                                                         },
                                                     )
                                                     LightText(
-                                                        text = "Edit",
+                                                        text = if (hasNoteText) "Edit" else "Add Note",
                                                         variant = LightTextVariant.Detail,
                                                         modifier = Modifier.lightClickable {
                                                             editingNote = note
@@ -566,7 +615,7 @@ class BookmarksScreen(
                                                 }
                                             }
                                         }
-                                        if (idx < chapterNotes.lastIndex) {
+                                        if (idx < displayNotes.lastIndex) {
                                             HorizontalDivider(
                                                 color = colors.content.copy(alpha = 0.16f),
                                                 thickness = 1.dp,

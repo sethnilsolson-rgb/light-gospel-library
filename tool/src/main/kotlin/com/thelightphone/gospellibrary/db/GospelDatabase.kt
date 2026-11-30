@@ -17,8 +17,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LanguageDictEntryEntity::class,
         SyncedHymnEntity::class,
         NoteEntity::class,
+        SyncedHandbookChapterEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class GospelDatabase : RoomDatabase() {
@@ -30,6 +31,7 @@ abstract class GospelDatabase : RoomDatabase() {
     abstract fun languageDictionaryDao(): LanguageDictionaryDao
     abstract fun hymnDao(): HymnDao
     abstract fun noteDao(): NoteDao
+    abstract fun handbookDao(): HandbookDao
 
     companion object {
         val MIGRATION_2_3 = object : Migration(2, 3) {
@@ -162,6 +164,27 @@ abstract class GospelDatabase : RoomDatabase() {
                     """
                     CREATE INDEX IF NOT EXISTS `index_notes_updatedAt`
                     ON `notes` (`updatedAt`)
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `synced_handbook_chapters` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `uri` TEXT NOT NULL,
+                        `orderIndex` INTEGER NOT NULL,
+                        `number` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `paragraphsEncoded` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
                     """.trimIndent()
                 )
             }

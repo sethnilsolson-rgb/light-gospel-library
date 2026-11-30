@@ -511,12 +511,6 @@ class ReaderViewModel(
 
         viewModelScope.launch {
             val existing = composing.existingNote
-            if (trimmed.isEmpty()) {
-                if (existing != null) {
-                    repository.deleteNote(existing)
-                }
-                return@launch
-            }
             if (existing != null) {
                 repository.saveNote(
                     existing.copy(
@@ -636,6 +630,7 @@ class ReaderScreen(
                     GospelDatabase.MIGRATION_3_4,
                     GospelDatabase.MIGRATION_4_5,
                     GospelDatabase.MIGRATION_5_6,
+                    GospelDatabase.MIGRATION_6_7,
                 )
                 fallbackToDestructiveMigration()
             }
@@ -1629,6 +1624,7 @@ private fun DictionaryLookupCard(
                     modifier = Modifier.padding(vertical = 8.dp)
                 )
                 existingNotes.take(2).forEach { note ->
+                    val hasNoteText = note.noteText.isNotBlank()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1638,20 +1634,27 @@ private fun DictionaryLookupCard(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             LightText(
-                                text = "NOTE",
+                                text = if (hasNoteText) "NOTE" else "UNDERLINE",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                             )
                             LightText(
-                                text = note.noteText,
-                                variant = LightTextVariant.Paragraph,
+                                text = if (hasNoteText) {
+                                    note.noteText
+                                } else if (note.quotedText.isNotBlank()) {
+                                    "\u201C${note.quotedText}\u201D"
+                                } else {
+                                    "Underlined passage"
+                                },
+                                variant = if (hasNoteText) LightTextVariant.Paragraph else LightTextVariant.Detail,
+                                lighten = !hasNoteText,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 2.dp),
                             )
                         }
                         LightText(
-                            text = "Edit",
+                            text = if (hasNoteText) "Edit" else "Add Note",
                             variant = LightTextVariant.Detail,
                             modifier = Modifier.padding(start = 10.dp),
                         )

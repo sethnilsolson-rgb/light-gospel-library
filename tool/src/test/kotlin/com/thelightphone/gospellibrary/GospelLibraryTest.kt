@@ -2,8 +2,12 @@ package com.thelightphone.gospellibrary
 
 import com.thelightphone.gospellibrary.data.ConferenceSyncService
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
+import com.thelightphone.gospellibrary.data.GospelSearchEngine
+import com.thelightphone.gospellibrary.data.HandbookData
+import com.thelightphone.gospellibrary.data.HandbookSyncService
 import com.thelightphone.gospellibrary.data.LanguageContentService
 import com.thelightphone.gospellibrary.data.LanguageDictionaryService
+import com.thelightphone.gospellibrary.data.SearchScope
 import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.gospellibrary.db.LanguageDictEntryEntity
 import com.thelightphone.gospellibrary.db.LanguageDictionaryDao
@@ -819,5 +823,132 @@ class GospelLibraryTest {
         assertEquals(1, annotated.spanStyles.size)
         assertEquals(0, annotated.spanStyles[0].start)
         assertEquals(4, annotated.spanStyles[0].end)
+    }
+
+    @Test
+    fun notesGroupByVolumeThenBookWithoutChapterBreakdown() {
+        val notes = listOf(
+            NoteEntity(
+                id = 1,
+                contentId = "scripture/ot/gen/1",
+                bookTitle = "Genesis",
+                chapterTitle = "Genesis 1",
+                anchorsEncoded = "0:0:5",
+                quotedText = "In the beginning",
+                noteText = "Creation note",
+                updatedAt = 5000L,
+            ),
+            NoteEntity(
+                id = 2,
+                contentId = "scripture/bofm/alma/32",
+                bookTitle = "Alma",
+                chapterTitle = "Alma 32",
+                anchorsEncoded = "20:0:5",
+                quotedText = "faith",
+                noteText = "", // underline-only highlight
+                updatedAt = 2000L,
+            ),
+            NoteEntity(
+                id = 3,
+                contentId = "scripture/bofm/1-ne/3",
+                bookTitle = "1 Nephi",
+                chapterTitle = "1 Nephi 3",
+                anchorsEncoded = "6:7:9",
+                quotedText = "go and do",
+                noteText = "Older 1 Nephi note",
+                updatedAt = 1000L,
+            ),
+            NoteEntity(
+                id = 4,
+                contentId = "scripture/bofm/1-ne/8",
+                bookTitle = "1 Nephi",
+                chapterTitle = "1 Nephi 8",
+                anchorsEncoded = "10:0:4",
+                quotedText = "tree",
+                noteText = "Newer 1 Nephi note",
+                updatedAt = 4000L,
+            ),
+            NoteEntity(
+                id = 5,
+                contentId = "handbook/38-church-policies-and-guidelines",
+                bookTitle = "General Handbook",
+                chapterTitle = "38. Church Policies and Guidelines",
+                anchorsEncoded = "0:0:6",
+                quotedText = "policy",
+                noteText = "Handbook reminder",
+                updatedAt = 6000L,
+            ),
+            NoteEntity(
+                id = 6,
+                contentId = "scripture/dc/dc/4",
+                bookTitle = "Doctrine & Covenants",
+                chapterTitle = "D&C 4",
+                anchorsEncoded = "0:0:8",
+                quotedText = "marvelous",
+                noteText = "",
+                updatedAt = 3500L,
+            ),
+        )
+
+        val volumes = WordNoteUtils.groupNotesByVolumeAndBook(notes)
+        assertEquals(
+            listOf("Book of Mormon", "Old Testament", "Doctrine & Covenants", "General Handbook"),
+            volumes.map { it.volumeTitle },
+        )
+
+        val bofm = volumes[0]
+        assertFalse(bofm.isSingleBook)
+        assertEquals(3, bofm.totalNoteCount)
+        // Canonical book order within Book of Mormon: 1 Nephi before Alma
+        assertEquals(listOf("1 Nephi", "Alma"), bofm.books.map { it.bookTitle })
+        // Notes from multiple chapters of 1 Nephi appear directly in one flat list, newest first
+        assertEquals(listOf(4L, 3L), bofm.books[0].notes.map { it.id })
+        assertEquals(listOf("1 Nephi 8", "1 Nephi 3"), bofm.books[0].notes.map { it.chapterTitle })
+        // Underline-only note (blank noteText) is preserved
+        assertEquals("", bofm.books[1].notes[0].noteText)
+
+        // Single-book volumes skip intermediate book list
+        assertTrue(volumes[2].isSingleBook) // D&C
+        assertTrue(volumes[3].isSingleBook) // General Handbook
+    }
+
+    @Test
+    fun bundledGeneralHandbookLoadsAndSearchesCleanly() {
+        val assetRoot = File("src/main/assets")
+        val assetProvider: (String) -> java.io.InputStream? = { path ->
+            val f = File(assetRoot, path)
+            if (f.isFile) f.inputStream() else null
+        }
+
+        HandbookData.ensureBundledLoaded(assetProvider)
+        val chapters = HandbookData.getChapters()
+        assertTrue(chapters.size >= 40, "Expected >= 40 handbook chapters, got ${chapters.size}")
+        assertTrue(chapters.any { it.number == 0 && it.title.contains("Introductory", ignoreCase = true) })
+        assertTrue(chapters.any { it.number == 38 && it.paragraphs.size > 100 })
+
+        val ch38 = chapters.first { it.number == 38 }
+        val loaded = HandbookData.getChapterContent(ch38.id)
+        assertNotNull(loaded)
+        assertEquals(ContentType.HANDBOOK, loaded.type)
+        assertTrue(loaded.verses.size > 100)
+        assertNotNull(loaded.prevId)
+
+        val (bookLabel, chapLabel) = WordNoteUtils.deriveGospelBookAndChapter(loaded)
+        assertEquals("General Handbook", bookLabel)
+        assertEquals(ch38.label, chapLabel)
+
+        val secResp = GospelSearchEngine.search(
+            rawQuery = "38.6",
+            scope = SearchScope.HANDBOOK,
+            assetStreamProvider = assetProvider,
+            conferenceTalks = emptyList(),
+            handbookChapters = chapters,
+        )
+        assertTrue(secResp.results.any { it.contentId == ch38.id }, "Expected direct section jump for 38.6")
+
+        val parsed = HandbookSyncService.parseBodyParagraphs(
+            """<div class="body-block"><section><header><p class="title-number">1.1</p><h2>God's Plan</h2></header><p>First paragraph.</p><ul><li><p>Bullet one</p></li></ul></section></div>"""
+        )
+        assertEquals(listOf("1.1 God's Plan", "First paragraph.", "• Bullet one"), parsed)
     }
 }

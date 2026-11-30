@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelRepository
+import com.thelightphone.gospellibrary.data.HandbookData
 import com.thelightphone.gospellibrary.data.HymnsData
 import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.gospellibrary.db.GospelDatabase
@@ -72,17 +73,22 @@ class HomeScreenViewModel(
     private val _classicHymnCount = MutableStateFlow(338)
     val classicHymnCount: StateFlow<Int> = _classicHymnCount.asStateFlow()
 
+    private val _handbookChapterCount = MutableStateFlow(40)
+    val handbookChapterCount: StateFlow<Int> = _handbookChapterCount.asStateFlow()
+
     private var lastReadJob: Job? = null
     private var bookmarkJob: Job? = null
     private var noteCountJob: Job? = null
     private var conferenceJob: Job? = null
     private var hymnsJob: Job? = null
+    private var handbookJob: Job? = null
     private var hasSyncedOnLaunch = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         repository.ensureConferenceAssetLoaded()
         repository.ensureHymnsLoaded()
+        repository.ensureHandbookLoaded()
 
         lastReadJob?.cancel()
         lastReadJob = viewModelScope.launch {
@@ -128,6 +134,14 @@ class HomeScreenViewModel(
             }
         }
 
+        handbookJob?.cancel()
+        handbookJob = viewModelScope.launch {
+            repository.syncedHandbookChapters.collect { synced ->
+                val count = HandbookData.getChapters(synced).size
+                if (count > 0) _handbookChapterCount.value = count
+            }
+        }
+
         if (!hasSyncedOnLaunch) {
             hasSyncedOnLaunch = true
             viewModelScope.launch {
@@ -154,6 +168,7 @@ class HomeScreen(
                     GospelDatabase.MIGRATION_3_4,
                     GospelDatabase.MIGRATION_4_5,
                     GospelDatabase.MIGRATION_5_6,
+                    GospelDatabase.MIGRATION_6_7,
                 )
                 fallbackToDestructiveMigration()
             }
@@ -179,6 +194,7 @@ class HomeScreen(
         val latestConferenceSubtitle by viewModel.latestConferenceSubtitle.collectAsState()
         val homeAndChurchHymnCount by viewModel.homeAndChurchHymnCount.collectAsState()
         val classicHymnCount by viewModel.classicHymnCount.collectAsState()
+        val handbookChapterCount by viewModel.handbookChapterCount.collectAsState()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -409,6 +425,38 @@ class HomeScreen(
                             )
                             LightText(
                                 text = "$classicHymnCount hymns • Complete classic hymnbook",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(20.dp))
+
+                        // General Handbook Section
+                        LightText(
+                            text = "GENERAL HANDBOOK",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act ->
+                                        HandbookListScreen(act)
+                                    })
+                                }
+                        ) {
+                            LightText(
+                                text = "General Handbook",
+                                variant = LightTextVariant.Subheading
+                            )
+                            LightText(
+                                text = "$handbookChapterCount chapters • Serving in the Church",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(top = 2.dp)

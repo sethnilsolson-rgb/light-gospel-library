@@ -41,6 +41,25 @@ data class NoteBookGroup(
     val chapters: List<NoteChapterGroup>,
 )
 
+data class NoteBookFlatGroup(
+    val bookKey: String,
+    val bookTitle: String,
+    val canonicalOrder: Int,
+    val latestUpdatedAt: Long,
+    val notes: List<NoteEntity>,
+)
+
+data class NoteVolumeGroup(
+    val volumeKey: String,
+    val volumeTitle: String,
+    val canonicalOrder: Int,
+    val isSingleBook: Boolean,
+    val latestUpdatedAt: Long,
+    val totalNoteCount: Int,
+    val books: List<NoteBookFlatGroup>,
+    val allNotes: List<NoteEntity>,
+)
+
 object WordNoteUtils {
 
     private fun isCjkChar(c: Char): Boolean {
@@ -298,7 +317,173 @@ object WordNoteUtils {
                 }
                 bookTitle to chapter.title
             }
+            ContentType.HANDBOOK -> {
+                "General Handbook" to chapter.title
+            }
         }
+    }
+
+    private data class ResolvedNoteLocation(
+        val volumeKey: String,
+        val volumeTitle: String,
+        val volumeOrder: Int,
+        val isSingleBook: Boolean,
+        val bookKey: String,
+        val bookTitle: String,
+        val bookOrder: Int,
+    )
+
+    private fun resolveVolumeOrder(volumeId: String): Pair<Int, String> = when (volumeId) {
+        "bofm" -> 0 to "Book of Mormon"
+        "ot" -> 1 to "Old Testament"
+        "nt" -> 2 to "New Testament"
+        "dc" -> 3 to "Doctrine & Covenants"
+        "pgp" -> 4 to "Pearl of Great Price"
+        else -> 9 to "Other"
+    }
+
+    private fun resolveNoteLocation(note: NoteEntity): ResolvedNoteLocation {
+        val id = note.contentId.trim()
+        if (id.startsWith("scripture/")) {
+            val parts = id.split("/")
+            if (parts.size >= 3) {
+                val volId = parts[1]
+                val bookId = parts[2]
+                val (volOrder, volTitle) = resolveVolumeOrder(volId)
+                val booksInVol = StandardWorksData.getBooksForVolume(volId)
+                val bookIdx = booksInVol.indexOfFirst { it.id == bookId }
+                val bookObj = booksInVol.getOrNull(bookIdx)
+                val isSingle = volId == "dc"
+                return ResolvedNoteLocation(
+                    volumeKey = volId,
+                    volumeTitle = volTitle,
+                    volumeOrder = volOrder,
+                    isSingleBook = isSingle,
+                    bookKey = bookId,
+                    bookTitle = bookObj?.shortTitle ?: note.bookTitle.ifBlank { bookId },
+                    bookOrder = if (bookIdx >= 0) bookIdx else Int.MAX_VALUE,
+                )
+            }
+        }
+        if (id.startsWith("bofm/")) {
+            val parts = id.split("/")
+            val bookId = parts.getOrNull(1).orEmpty()
+            val booksInVol = StandardWorksData.getBooksForVolume("bofm")
+            val bookIdx = booksInVol.indexOfFirst { it.id == bookId }
+            val bookObj = booksInVol.getOrNull(bookIdx)
+            return ResolvedNoteLocation(
+                volumeKey = "bofm",
+                volumeTitle = "Book of Mormon",
+                volumeOrder = 0,
+                isSingleBook = false,
+                bookKey = bookId.ifBlank { note.bookTitle },
+                bookTitle = bookObj?.shortTitle ?: note.bookTitle.ifBlank { "Book of Mormon" },
+                bookOrder = if (bookIdx >= 0) bookIdx else Int.MAX_VALUE,
+            )
+        }
+        if (id.startsWith("gc/")) {
+            return ResolvedNoteLocation(
+                volumeKey = "gc",
+                volumeTitle = "General Conference",
+                volumeOrder = 5,
+                isSingleBook = true,
+                bookKey = "gc",
+                bookTitle = "General Conference",
+                bookOrder = 0,
+            )
+        }
+        if (id.startsWith("handbook/")) {
+            return ResolvedNoteLocation(
+                volumeKey = "handbook",
+                volumeTitle = "General Handbook",
+                volumeOrder = 6,
+                isSingleBook = true,
+                bookKey = "handbook",
+                bookTitle = "General Handbook",
+                bookOrder = 0,
+            )
+        }
+        if (id.startsWith("hymn/")) {
+            val isClassic = id.contains("/1985/") || id.contains("1985")
+            return if (isClassic) {
+                ResolvedNoteLocation(
+                    volumeKey = "hymn-1985",
+                    volumeTitle = HymnBook.CLASSIC_1985.title,
+                    volumeOrder = 8,
+                    isSingleBook = true,
+                    bookKey = "hymn-1985",
+                    bookTitle = HymnBook.CLASSIC_1985.title,
+                    bookOrder = 0,
+                )
+            } else {
+                ResolvedNoteLocation(
+                    volumeKey = "hymn-hc",
+                    volumeTitle = HymnBook.HOME_AND_CHURCH.title,
+                    volumeOrder = 7,
+                    isSingleBook = true,
+                    bookKey = "hymn-hc",
+                    bookTitle = HymnBook.HOME_AND_CHURCH.title,
+                    bookOrder = 0,
+                )
+            }
+        }
+        val fallbackBook = note.bookTitle.ifBlank { "Other" }
+        return ResolvedNoteLocation(
+            volumeKey = "other",
+            volumeTitle = "Other",
+            volumeOrder = 9,
+            isSingleBook = false,
+            bookKey = fallbackBook,
+            bookTitle = fallbackBook,
+            bookOrder = Int.MAX_VALUE,
+        )
+    }
+
+    /**
+     * Groups notes by Book of Scripture / Volume (Book of Mormon, Old Testament, New Testament,
+     * Doctrine & Covenants, Pearl of Great Price, General Conference, General Handbook, Hymns)
+     * in canonical order, then by Book (e.g., 1 Nephi, 2 Nephi, Alma) in canonical book order,
+     * with NO chapter breakdown — notes within each book are sorted newest first.
+     */
+    fun groupNotesByVolumeAndBook(notes: List<NoteEntity>): List<NoteVolumeGroup> {
+        if (notes.isEmpty()) return emptyList()
+        val tagged = notes.map { it to resolveNoteLocation(it) }
+        return tagged
+            .groupBy { it.second.volumeKey }
+            .values
+            .map { volumePairs ->
+                val sample = volumePairs.first().second
+                val sortedAllNotes = volumePairs.map { it.first }.sortedByDescending { it.updatedAt }
+                val books = volumePairs
+                    .groupBy { it.second.bookKey }
+                    .values
+                    .map { bookPairs ->
+                        val bSample = bookPairs.first().second
+                        val sortedBookNotes = bookPairs.map { it.first }.sortedByDescending { it.updatedAt }
+                        NoteBookFlatGroup(
+                            bookKey = bSample.bookKey,
+                            bookTitle = bSample.bookTitle,
+                            canonicalOrder = bSample.bookOrder,
+                            latestUpdatedAt = sortedBookNotes.first().updatedAt,
+                            notes = sortedBookNotes,
+                        )
+                    }
+                    .sortedWith(
+                        compareBy<NoteBookFlatGroup> { it.canonicalOrder }
+                            .thenBy { it.bookTitle.lowercase() }
+                    )
+                NoteVolumeGroup(
+                    volumeKey = sample.volumeKey,
+                    volumeTitle = sample.volumeTitle,
+                    canonicalOrder = sample.volumeOrder,
+                    isSingleBook = sample.isSingleBook,
+                    latestUpdatedAt = sortedAllNotes.first().updatedAt,
+                    totalNoteCount = sortedAllNotes.size,
+                    books = books,
+                    allNotes = sortedAllNotes,
+                )
+            }
+            .sortedBy { it.canonicalOrder }
     }
 
     /**
