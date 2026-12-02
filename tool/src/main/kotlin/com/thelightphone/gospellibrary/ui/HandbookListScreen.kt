@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -33,12 +31,11 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -178,12 +175,8 @@ class HandbookListScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val chapters by viewModel.chapters.collectAsState()
         val filterQuery by viewModel.filterQuery.collectAsState()
-        val isFilterEditing by viewModel.isFilterEditing.collectAsState()
         val isSyncing by viewModel.isSyncing.collectAsState()
         val syncMessage by viewModel.syncMessage.collectAsState()
-
-        val filterFieldState = rememberTextFieldState(filterQuery)
-        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             val colors = LightThemeTokens.colors
@@ -194,39 +187,35 @@ class HandbookListScreen(
                     .fillMaxSize()
                     .background(colors.background),
             ) {
-                if (isFilterEditing) {
-                    LightTextInputEditor(
-                        title = "Filter Handbook",
-                        state = filterFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.applyFilter(seq.toString()) },
-                        onBack = { viewModel.closeFilter() },
-                        modifier = Modifier.fillMaxSize(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .swipeToBack { goBack() },
+                ) {
+                    BatteryTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        center = LightTopBarCenter.Text("General Handbook"),
+                        rightButton = LightBarButton.LightIcon(
+                            icon = LightIcons.SEARCH,
+                            contentDescription = "Filter Handbook",
+                            onClick = {
+                                editText(
+                                    title = "Filter Handbook",
+                                    text = filterQuery,
+                                    singleLine = true,
+                                    submitIcon = LightIcons.SEARCH,
+                                ) { result ->
+                                    if (result is LightTextEditResult.Submitted) {
+                                        viewModel.applyFilter(result.text)
+                                    }
+                                }
+                            },
+                        ),
+                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .swipeToBack { goBack() },
-                    ) {
-                        BatteryTopBar(
-                            leftButton = LightBarButton.LightIcon(
-                                icon = LightIcons.BACK,
-                                onClick = { goBack() },
-                            ),
-                            center = LightTopBarCenter.Text("General Handbook"),
-                            rightButton = LightBarButton.LightIcon(
-                                icon = LightIcons.SEARCH,
-                                contentDescription = "Filter Handbook",
-                                onClick = {
-                                    filterFieldState.setTextAndPlaceCursorAtEnd(filterQuery)
-                                    viewModel.openFilter()
-                                },
-                            ),
-                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
-                        )
 
                         // Refresh / Check for Updates row
                         Row(
@@ -356,7 +345,6 @@ class HandbookListScreen(
                                 Spacer(modifier = Modifier.height(16.dp))
                             }
                         }
-                    }
                 }
             }
         }

@@ -13,8 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,12 +32,11 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -194,12 +191,8 @@ class HymnListScreen(
         val selectedBook by viewModel.selectedBook.collectAsState()
         val hymns by viewModel.hymns.collectAsState()
         val filterQuery by viewModel.filterQuery.collectAsState()
-        val isFilterEditing by viewModel.isFilterEditing.collectAsState()
         val isSyncing by viewModel.isSyncing.collectAsState()
         val syncMessage by viewModel.syncMessage.collectAsState()
-
-        val filterFieldState = rememberTextFieldState(filterQuery)
-        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -207,41 +200,35 @@ class HymnListScreen(
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
             ) {
-                if (isFilterEditing) {
-                    LightTextInputEditor(
-                        title = "Jump to Hymn # or Title",
-                        state = filterFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { seq ->
-                            viewModel.applyFilter(seq.toString())
-                        },
-                        onBack = { viewModel.closeFilter() },
-                        modifier = Modifier.fillMaxSize(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .swipeToBack { goBack() }
+                ) {
+                    BatteryTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        center = LightTopBarCenter.Text("Hymns"),
+                        rightButton = LightBarButton.LightIcon(
+                            icon = LightIcons.SEARCH,
+                            contentDescription = "Filter Hymns",
+                            onClick = {
+                                editText(
+                                    title = "Jump to Hymn # or Title",
+                                    text = filterQuery,
+                                    singleLine = true,
+                                    submitIcon = LightIcons.SEARCH,
+                                ) { result ->
+                                    if (result is LightTextEditResult.Submitted) {
+                                        viewModel.applyFilter(result.text)
+                                    }
+                                }
+                            },
+                        ),
+                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .swipeToBack { goBack() }
-                    ) {
-                        BatteryTopBar(
-                            leftButton = LightBarButton.LightIcon(
-                                icon = LightIcons.BACK,
-                                onClick = { goBack() },
-                            ),
-                            center = LightTopBarCenter.Text("Hymns"),
-                            rightButton = LightBarButton.LightIcon(
-                                icon = LightIcons.SEARCH,
-                                contentDescription = "Filter Hymns",
-                                onClick = {
-                                    filterFieldState.setTextAndPlaceCursorAtEnd(filterQuery)
-                                    viewModel.openFilter()
-                                },
-                            ),
-                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
-                        )
 
                         // Two-book switcher: Home & Church | Classic (1985)
                         Row(
@@ -361,7 +348,6 @@ class HymnListScreen(
                                                 shape = RoundedCornerShape(4.dp),
                                             )
                                             .lightClickable {
-                                                filterFieldState.setTextAndPlaceCursorAtEnd("")
                                                 viewModel.clearFilter()
                                             }
                                             .padding(horizontal = 8.dp, vertical = 3.dp)
@@ -433,7 +419,6 @@ class HymnListScreen(
 
                             Spacer(modifier = Modifier.height(16.dp))
                         }
-                    }
                 }
             }
         }

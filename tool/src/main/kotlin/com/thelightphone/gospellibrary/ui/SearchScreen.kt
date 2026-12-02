@@ -15,10 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -37,13 +36,12 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.buildDatabase
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextField
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -209,9 +207,6 @@ class SearchScreen(
         val matchedTopics by viewModel.matchedTopics.collectAsState()
         val results by viewModel.results.collectAsState()
 
-        val textFieldState = rememberTextFieldState(query)
-        val keyboardOptionsFlow = rememberKeyboardOptions()
-
         val directCount = results.count { it.matchKind != SearchMatchKind.CONCEPT }
         val relatedCount = results.count { it.matchKind == SearchMatchKind.CONCEPT }
         val filteredResults = when (kindFilter) {
@@ -220,69 +215,70 @@ class SearchScreen(
             ResultKindFilter.RELATED -> results.filter { it.matchKind == SearchMatchKind.CONCEPT }
         }
 
+        LaunchedEffect(isEditing) {
+            if (!isEditing) return@LaunchedEffect
+            viewModel.closeEditor()
+            editText(
+                title = "Search Scriptures, Talks & Hymns",
+                text = query,
+                singleLine = true,
+                submitIcon = LightIcons.SEARCH,
+            ) { result ->
+                when (result) {
+                    is LightTextEditResult.Submitted -> {
+                        val q = result.text.trim()
+                        if (q.isNotBlank()) {
+                            viewModel.runSearch(q)
+                        } else if (query.isBlank()) {
+                            goBack()
+                        }
+                    }
+                    else -> {
+                        if (query.isBlank()) {
+                            goBack()
+                        }
+                    }
+                }
+            }
+        }
+
         LightTheme(colors = themeColors) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
             ) {
-                if (isEditing) {
-                    LightTextInputEditor(
-                        title = "Search Scriptures, Talks & Hymns",
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { charSeq ->
-                            val q = charSeq.toString().trim()
-                            if (q.isNotBlank()) {
-                                viewModel.runSearch(q)
-                            } else {
-                                viewModel.closeEditor()
-                            }
-                        },
-                        onBack = {
-                            if (query.isBlank()) {
-                                goBack()
-                            } else {
-                                viewModel.closeEditor()
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
+                val edgeBackPx = with(LocalDensity.current) { 44.dp.toPx() }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .swipeToBack(sideOnly = true, edgeThresholdPx = edgeBackPx) { goBack() }
+                ) {
+                    LightTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        center = LightTopBarCenter.Text("Search"),
+                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
-                } else {
-                    val edgeBackPx = with(LocalDensity.current) { 44.dp.toPx() }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .swipeToBack(sideOnly = true, edgeThresholdPx = edgeBackPx) { goBack() }
-                    ) {
-                        LightTopBar(
-                            leftButton = LightBarButton.LightIcon(
-                                icon = LightIcons.BACK,
-                                onClick = { goBack() },
-                            ),
-                            center = LightTopBarCenter.Text("Search"),
-                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
-                        )
 
-                        // Search Query Field
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 1.5f.gridUnitsAsDp(), vertical = 4.dp)
-                        ) {
-                            LightTextField(
-                                label = "",
-                                value = query,
-                                placeholder = "Word, phrase, topic, or Alma 32:21...",
-                                onClick = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd(query)
-                                    viewModel.openEditor()
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
+                    // Search Query Field
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 1.5f.gridUnitsAsDp(), vertical = 4.dp)
+                    ) {
+                        LightTextField(
+                            label = "",
+                            value = query,
+                            placeholder = "Word, phrase, topic, or Alma 32:21...",
+                            onClick = {
+                                viewModel.openEditor()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
 
                         // Scope Filter Chips (All / BofM / NT / OT / D&C / PGP / Conf.)
                         Row(
@@ -367,7 +363,6 @@ class SearchScreen(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .lightClickable {
-                                                        textFieldState.setTextAndPlaceCursorAtEnd(topic)
                                                         viewModel.runSearch(topic)
                                                     }
                                                     .padding(end = 1.5f.gridUnitsAsDp(), top = 8.dp, bottom = 8.dp),
@@ -448,7 +443,6 @@ class SearchScreen(
                                 }
                             }
                         }
-                    }
                 }
             }
         }

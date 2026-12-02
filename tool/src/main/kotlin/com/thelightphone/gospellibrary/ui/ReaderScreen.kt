@@ -874,34 +874,23 @@ class ReaderScreen(
         val showLanguageToggle = availableLanguages.size > 1
         val isOverlayOpen = heldWord != null || isLookingUp || lookupResult != null
 
+        LaunchedEffect(composingNote) {
+            val activeComposing = composingNote ?: return@LaunchedEffect
+            editReaderNote(
+                title = chapter?.title ?: "Note",
+                quotedExcerpt = activeComposing.quotedExcerpt,
+                initialText = activeComposing.existingNote?.noteText.orEmpty(),
+                onSave = { viewModel.saveComposingNote(it) },
+                onBack = { viewModel.dismissNoteComposer() },
+                onDelete = if (activeComposing.existingNote != null) {
+                    { viewModel.deleteComposingNote() }
+                } else {
+                    null
+                },
+            )
+        }
+
         LightTheme(colors = themeColors) {
-            val activeComposing = composingNote
-            if (activeComposing != null) {
-                val existingText = activeComposing.existingNote?.noteText.orEmpty()
-                val noteState = remember(activeComposing) {
-                    TextFieldState(
-                        initialText = existingText,
-                        initialSelection = TextRange(existingText.length),
-                    )
-                }
-                ReaderNoteComposer(
-                    title = chapter?.title ?: "Note",
-                    quotedExcerpt = activeComposing.quotedExcerpt,
-                    state = noteState,
-                    keyboardOptionsFlow = keyboardOptionsFlow,
-                    vibrator = vibrator,
-                    onSave = { viewModel.saveComposingNote(it) },
-                    onBack = { viewModel.dismissNoteComposer() },
-                    onDelete = if (activeComposing.existingNote != null) {
-                        { viewModel.deleteComposingNote() }
-                    } else {
-                        null
-                    },
-                    editorKey = activeComposing.existingNote?.id ?: activeComposing.quotedExcerpt,
-                    isForeground = isForeground,
-                )
-                return@LightTheme
-            }
 
             Box(
                 modifier = Modifier
