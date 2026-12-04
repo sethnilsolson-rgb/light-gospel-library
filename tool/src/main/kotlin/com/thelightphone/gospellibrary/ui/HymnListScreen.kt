@@ -180,14 +180,32 @@ class HymnListScreen(
         filesDir = lightContext.filesDir,
     )
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<HymnListViewModel>
         get() = HymnListViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = HymnListViewModel(HymnBook.fromId(initialBookId), repository)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val selectedBook by viewModel.selectedBook.collectAsState()
         val hymns by viewModel.hymns.collectAsState()
         val filterQuery by viewModel.filterQuery.collectAsState()
@@ -211,6 +229,7 @@ class HymnListScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("Hymns"),
+                        isForeground = isForeground,
                         rightButton = LightBarButton.LightIcon(
                             icon = LightIcons.SEARCH,
                             contentDescription = "Filter Hymns",

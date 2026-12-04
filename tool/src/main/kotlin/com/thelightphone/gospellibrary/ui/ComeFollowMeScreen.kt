@@ -154,12 +154,30 @@ class ComeFollowMeScreen(
     override val viewModelClass: Class<ComeFollowMeViewModel>
         get() = ComeFollowMeViewModel::class.java
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
+
     override fun createViewModel() = ComeFollowMeViewModel(repository)
 
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val allWeeks by viewModel.allWeeks.collectAsState()
         val currentWeek by viewModel.currentWeek.collectAsState()
         val selectedYear by viewModel.selectedYear.collectAsState()
@@ -193,6 +211,7 @@ class ComeFollowMeScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("Come, Follow Me"),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
 

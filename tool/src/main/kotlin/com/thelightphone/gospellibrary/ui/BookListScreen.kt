@@ -30,6 +30,7 @@ import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class BookListViewModel : LightViewModel<Unit>()
 
@@ -38,14 +39,32 @@ class BookListScreen(
     private val volume: ScriptureVolume,
 ) : LightScreen<Unit, BookListViewModel>(sealedActivity) {
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<BookListViewModel>
         get() = BookListViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = BookListViewModel()
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val books = StandardWorksData.getBooksForVolume(volume.id)
 
         LightTheme(colors = themeColors) {
@@ -62,6 +81,7 @@ class BookListScreen(
                             onClick = { goBack() }
                         ),
                         center = LightTopBarCenter.Text(volume.shortTitle),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp())
                     )
 

@@ -207,9 +207,27 @@ class HomeScreen(
         }
     }
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
+
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val lastRead by viewModel.lastRead.collectAsState()
         val bookmarkCount by viewModel.bookmarkCount.collectAsState()
         val noteCount by viewModel.noteCount.collectAsState()
@@ -249,6 +267,7 @@ class HomeScreen(
                                 })
                             }
                         ),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 2.dp)
                     )
 

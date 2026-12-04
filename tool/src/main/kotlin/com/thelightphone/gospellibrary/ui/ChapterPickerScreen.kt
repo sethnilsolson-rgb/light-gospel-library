@@ -29,6 +29,7 @@ import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class ChapterPickerViewModel : LightViewModel<Unit>()
 
@@ -37,14 +38,32 @@ class ChapterPickerScreen(
     private val book: ScriptureBook,
 ) : LightScreen<Unit, ChapterPickerViewModel>(sealedActivity) {
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<ChapterPickerViewModel>
         get() = ChapterPickerViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = ChapterPickerViewModel()
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -61,6 +80,7 @@ class ChapterPickerScreen(
                             onClick = { goBack() }
                         ),
                         center = LightTopBarCenter.Text(screenTitle),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp())
                     )
 

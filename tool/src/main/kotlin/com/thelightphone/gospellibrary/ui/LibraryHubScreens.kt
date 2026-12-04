@@ -68,14 +68,32 @@ class ScripturesHubScreen(
     sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, ScripturesHubViewModel>(sealedActivity) {
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<ScripturesHubViewModel>
         get() = ScripturesHubViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = ScripturesHubViewModel()
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -95,6 +113,7 @@ class ScripturesHubScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("Scriptures"),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp()),
                     )
 
@@ -240,14 +259,32 @@ class LibraryMoreScreen(
         filesDir = lightContext.filesDir,
     )
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<LibraryMoreViewModel>
         get() = LibraryMoreViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = LibraryMoreViewModel(repository)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val latestConferenceTitle by viewModel.latestConferenceTitle.collectAsState()
         val latestConferenceSubtitle by viewModel.latestConferenceSubtitle.collectAsState()
         val homeAndChurchHymnCount by viewModel.homeAndChurchHymnCount.collectAsState()
@@ -272,6 +309,7 @@ class LibraryMoreScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("More"),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp()),
                     )
 
@@ -477,14 +515,32 @@ class HomeShortcutPickerScreen(
         filesDir = lightContext.filesDir,
     )
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<HomeShortcutPickerViewModel>
         get() = HomeShortcutPickerViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = HomeShortcutPickerViewModel(slot, repository)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val currentShortcut by viewModel.currentShortcut.collectAsState()
         val lastRead by viewModel.lastRead.collectAsState()
         val conferencePeriods by viewModel.conferencePeriods.collectAsState()
@@ -541,6 +597,7 @@ class HomeShortcutPickerScreen(
                             onClick = { stepBack() },
                         ),
                         center = LightTopBarCenter.Text(headerTitle),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp()),
                     )
 

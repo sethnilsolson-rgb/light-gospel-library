@@ -165,14 +165,32 @@ class HandbookListScreen(
         filesDir = lightContext.filesDir,
     )
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<HandbookListViewModel>
         get() = HandbookListViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = HandbookListViewModel(repository)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val chapters by viewModel.chapters.collectAsState()
         val filterQuery by viewModel.filterQuery.collectAsState()
         val isSyncing by viewModel.isSyncing.collectAsState()
@@ -198,6 +216,7 @@ class HandbookListScreen(
                             onClick = { goBack() },
                         ),
                         center = LightTopBarCenter.Text("General Handbook"),
+                        isForeground = isForeground,
                         rightButton = LightBarButton.LightIcon(
                             icon = LightIcons.SEARCH,
                             contentDescription = "Filter Handbook",

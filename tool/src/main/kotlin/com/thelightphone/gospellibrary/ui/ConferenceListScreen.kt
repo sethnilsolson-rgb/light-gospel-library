@@ -190,14 +190,32 @@ class ConferenceListScreen(
         filesDir = lightContext.filesDir,
     )
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<ConferenceListViewModel>
         get() = ConferenceListViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel() = ConferenceListViewModel(repository)
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val periods by viewModel.periods.collectAsState()
         val selectedPeriodId by viewModel.selectedPeriodId.collectAsState()
         val isSyncing by viewModel.isSyncing.collectAsState()
@@ -231,6 +249,7 @@ class ConferenceListScreen(
                             } else {
                                 LightTopBarCenter.Text(conference?.name ?: "General Conference")
                             },
+                            isForeground = isForeground,
                             centerTitleForMeasure = conference?.name ?: "General Conference",
                             centerExtraWidthDp = if (showLanguageToggle) 44.dp else 0.dp,
                         )
