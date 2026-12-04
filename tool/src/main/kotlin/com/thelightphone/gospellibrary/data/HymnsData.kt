@@ -130,6 +130,18 @@ object HymnsData {
         return homeAndChurch + classic
     }
 
+    fun findHymnByContentId(
+        contentId: String,
+        synced: List<SyncedHymnEntity> = emptyList(),
+    ): HymnItem? {
+        val book = when {
+            contentId.startsWith("hymn/home-and-church/") -> HymnBook.HOME_AND_CHURCH
+            contentId.startsWith("hymn/1985/") -> HymnBook.CLASSIC_1985
+            else -> return null
+        }
+        return getHymnsForBook(book, synced).firstOrNull { it.id == contentId }
+    }
+
     fun getHymnContent(
         contentId: String,
         synced: List<SyncedHymnEntity> = emptyList(),

@@ -1093,4 +1093,53 @@ class GospelLibraryTest {
         assertEquals(4, GospelReaderPaginator.pageIndexForAnchor(normalPages, page4Anchor))
         assertEquals(2, GospelReaderPaginator.pageIndexForAnchor(fullScreenPages, page4Anchor))
     }
+
+    @Test
+    fun hymnSheetMusicExtractsPdfUrlAndSafeCacheFilename() {
+        val withSheetPdf = """
+            {
+              "meta": {
+                "pdf": {"source": "https://assets.churchofjesuschrist.org/fallback.pdf"},
+                "sheetMusicPdf": {"source": "https://assets.churchofjesuschrist.org/sheet.pdf"}
+              }
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://assets.churchofjesuschrist.org/sheet.pdf",
+            com.thelightphone.gospellibrary.data.HymnSheetMusicService.extractSheetMusicPdfUrl(withSheetPdf),
+        )
+
+        val fallbackOnly = """
+            {
+              "meta": {
+                "pdf": {"source": "https://assets.churchofjesuschrist.org/only_pdf.pdf"}
+              }
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://assets.churchofjesuschrist.org/only_pdf.pdf",
+            com.thelightphone.gospellibrary.data.HymnSheetMusicService.extractSheetMusicPdfUrl(fallbackOnly),
+        )
+
+        val copyrightedNoPdf = """{"meta": {"title": "How Great Thou Art"}}"""
+        assertEquals(
+            null,
+            com.thelightphone.gospellibrary.data.HymnSheetMusicService.extractSheetMusicPdfUrl(copyrightedNoPdf),
+        )
+
+        val sampleHymn = com.thelightphone.gospellibrary.model.HymnItem(
+            id = "hymn/home-and-church/1001",
+            bookId = "home-and-church",
+            number = 1001,
+            slug = "come-thou-fount-of-every-blessing",
+            uri = "/music/hymns-for-home-and-church/come-thou-fount-of-every-blessing",
+            title = "Come, Thou Fount of Every Blessing",
+            topic = "Praise",
+            stanzas = listOf("1. Come, thou Fount..."),
+        )
+        assertEquals(
+            "home-and-church_1001.pdf",
+            com.thelightphone.gospellibrary.data.HymnSheetMusicService.cacheFileName(sampleHymn),
+        )
+    }
 }

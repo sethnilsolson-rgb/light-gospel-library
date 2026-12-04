@@ -75,9 +75,22 @@ class HymnListViewModel(
     private val _syncMessage = MutableStateFlow<String?>(null)
     val syncMessage: StateFlow<String?> = _syncMessage.asStateFlow()
 
+    private val _cachedSheetCount = MutableStateFlow(0)
+    val cachedSheetCount: StateFlow<Int> = _cachedSheetCount.asStateFlow()
+
+    private val _totalBookHymnCount = MutableStateFlow(0)
+    val totalBookHymnCount: StateFlow<Int> = _totalBookHymnCount.asStateFlow()
+
+    private val _isDownloadingSheets = MutableStateFlow(false)
+    val isDownloadingSheets: StateFlow<Boolean> = _isDownloadingSheets.asStateFlow()
+
+    private val _sheetDownloadMessage = MutableStateFlow<String?>(null)
+    val sheetDownloadMessage: StateFlow<String?> = _sheetDownloadMessage.asStateFlow()
+
     private var syncedCache: List<SyncedHymnEntity> = emptyList()
     private var collectJob: Job? = null
     private var syncJob: Job? = null
+    private var sheetDownloadJob: Job? = null
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
@@ -93,8 +106,16 @@ class HymnListViewModel(
         }
     }
 
+    override fun onCleared() {
+        sheetDownloadJob?.cancel()
+        super.onCleared()
+    }
+
     fun selectBook(book: HymnBook) {
         if (_selectedBook.value == book) return
+        sheetDownloadJob?.cancel()
+        _isDownloadingSheets.value = false
+        _sheetDownloadMessage.value = null
         _selectedBook.value = book
         _syncMessage.value = null
         refreshList()
@@ -136,8 +157,47 @@ class HymnListViewModel(
         }
     }
 
+    fun toggleDownloadAllSheetMusic() {
+        if (_isDownloadingSheets.value) {
+            sheetDownloadJob?.cancel()
+            _isDownloadingSheets.value = false
+            _sheetDownloadMessage.value = "Paused — already downloaded hymns are saved."
+            refreshList()
+            return
+        }
+        val book = _selectedBook.value
+        val full = HymnsData.getHymnsForBook(book, syncedCache)
+        if (full.isEmpty()) return
+        sheetDownloadJob?.cancel()
+        sheetDownloadJob = viewModelScope.launch {
+            _isDownloadingSheets.value = true
+            _sheetDownloadMessage.value = "Starting download..."
+            try {
+                val res = repository.downloadAllSheetMusic(full) { done, total ->
+                    _cachedSheetCount.value = repository.countCachedSheetMusic(full)
+                    _sheetDownloadMessage.value = "Downloading $done/$total..."
+                }
+                _cachedSheetCount.value = repository.countCachedSheetMusic(full)
+                _sheetDownloadMessage.value = when {
+                    res.failed == 0 && res.unavailable == 0 ->
+                        "All ${res.totalAvailableCached} hymns saved offline."
+                    res.failed == 0 ->
+                        "${res.totalAvailableCached} saved offline (${res.unavailable} copyright restricted)."
+                    res.totalAvailableCached > 0 ->
+                        "${res.totalAvailableCached} saved • ${res.failed} failed (tap to retry)."
+                    else ->
+                        "Unable to connect. Check Wi-Fi and try again."
+                }
+            } finally {
+                _isDownloadingSheets.value = false
+            }
+        }
+    }
+
     private fun refreshList() {
         val full = HymnsData.getHymnsForBook(_selectedBook.value, syncedCache)
+        _totalBookHymnCount.value = full.size
+        _cachedSheetCount.value = repository.countCachedSheetMusic(full)
         val q = _filterQuery.value.trim().lowercase(Locale.US)
         if (q.isEmpty()) {
             _hymns.value = full
@@ -211,6 +271,10 @@ class HymnListScreen(
         val filterQuery by viewModel.filterQuery.collectAsState()
         val isSyncing by viewModel.isSyncing.collectAsState()
         val syncMessage by viewModel.syncMessage.collectAsState()
+        val cachedSheetCount by viewModel.cachedSheetCount.collectAsState()
+        val totalBookHymnCount by viewModel.totalBookHymnCount.collectAsState()
+        val isDownloadingSheets by viewModel.isDownloadingSheets.collectAsState()
+        val sheetDownloadMessage by viewModel.sheetDownloadMessage.collectAsState()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -308,7 +372,7 @@ class HymnListScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(end = 1.5f.gridUnitsAsDp(), bottom = 12.dp)
+                                        .padding(end = 1.5f.gridUnitsAsDp(), bottom = 8.dp)
                                         .border(
                                             width = 1.dp,
                                             color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
@@ -332,6 +396,51 @@ class HymnListScreen(
                                         )
                                     }
                                     syncMessage?.let { msg ->
+                                        LightText(
+                                            text = msg,
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                            modifier = Modifier.padding(top = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Offline Sheet Music batch cache card (works for both hymnbooks)
+                            if (totalBookHymnCount > 0) {
+                                val allSaved = cachedSheetCount >= totalBookHymnCount
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = 1.5f.gridUnitsAsDp(), bottom = 12.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.35f),
+                                            shape = RoundedCornerShape(4.dp),
+                                        )
+                                        .lightClickable { viewModel.toggleDownloadAllSheetMusic() }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        LightText(
+                                            text = "Sheet Music Offline ($cachedSheetCount/$totalBookHymnCount)",
+                                            variant = LightTextVariant.Detail,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        LightText(
+                                            text = when {
+                                                isDownloadingSheets -> "Stop"
+                                                allSaved -> "Saved ✓"
+                                                else -> "Download"
+                                            },
+                                            variant = LightTextVariant.Detail,
+                                            lighten = !isDownloadingSheets && allSaved,
+                                        )
+                                    }
+                                    sheetDownloadMessage?.let { msg ->
                                         LightText(
                                             text = msg,
                                             variant = LightTextVariant.Detail,

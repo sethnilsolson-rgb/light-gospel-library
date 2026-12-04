@@ -1,5 +1,6 @@
 package com.thelightphone.gospellibrary.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -25,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,10 +58,12 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.GospelRepository
+import com.thelightphone.gospellibrary.data.SheetMusicLoadResult
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.model.ContentChapter
+import com.thelightphone.gospellibrary.model.ContentType
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.ReaderFontSize
 import com.thelightphone.gospellibrary.model.ReaderPageMode
@@ -238,6 +242,22 @@ class ReaderViewModel(
     private val _lookupResult = MutableStateFlow<WordLookupResult?>(null)
     val lookupResult: StateFlow<WordLookupResult?> = _lookupResult.asStateFlow()
 
+    // Hymn Sheet Music state
+    private val _isSheetMusicMode = MutableStateFlow(false)
+    val isSheetMusicMode: StateFlow<Boolean> = _isSheetMusicMode.asStateFlow()
+
+    private val _sheetMusicPages = MutableStateFlow<List<Bitmap>>(emptyList())
+    val sheetMusicPages: StateFlow<List<Bitmap>> = _sheetMusicPages.asStateFlow()
+
+    private val _isLoadingSheetMusic = MutableStateFlow(false)
+    val isLoadingSheetMusic: StateFlow<Boolean> = _isLoadingSheetMusic.asStateFlow()
+
+    private val _sheetMusicError = MutableStateFlow<String?>(null)
+    val sheetMusicError: StateFlow<String?> = _sheetMusicError.asStateFlow()
+
+    private val _sheetMusicPaperMode = MutableStateFlow(false)
+    val sheetMusicPaperMode: StateFlow<Boolean> = _sheetMusicPaperMode.asStateFlow()
+
     private val recentScrollPositions = mutableMapOf<String, RecentScrollEntry>()
     private var currentScrollPermille: Int = 0
     private var currentScrollPx: Int? = null
@@ -250,6 +270,14 @@ class ReaderViewModel(
     private var languagesJob: Job? = null
     private var lookupJob: Job? = null
     private var scrollSaveJob: Job? = null
+    private var sheetMusicJob: Job? = null
+    private var loadedSheetMusicContentId: String? = null
+
+    override fun onCleared() {
+        sheetMusicJob?.cancel()
+        _sheetMusicPages.value = emptyList()
+        super.onCleared()
+    }
 
     private fun armReturnScrollRestore() {
         if (_chapter.value == null) return
@@ -377,6 +405,17 @@ class ReaderViewModel(
             )
             _chapter.value = resolvedChapter
             refreshLookupEnabled(resolvedChapter?.langCode ?: language.code)
+
+            if (resolvedChapter?.type != ContentType.HYMN) {
+                sheetMusicJob?.cancel()
+                _isSheetMusicMode.value = false
+                _isLoadingSheetMusic.value = false
+                _sheetMusicError.value = null
+                _sheetMusicPages.value = emptyList()
+                loadedSheetMusicContentId = null
+            } else if (_isSheetMusicMode.value) {
+                loadSheetMusicForCurrentHymn(forceReload = false)
+            }
 
             if (resolvedChapter != null) {
                 repository.recordLastRead(resolvedChapter, targetPermille)
@@ -645,6 +684,73 @@ class ReaderViewModel(
     fun toggleFullScreen() {
         _isFullScreen.value = !_isFullScreen.value
     }
+
+    fun toggleSheetMusicMode() {
+        if (_chapter.value?.type != ContentType.HYMN) return
+        val entering = !_isSheetMusicMode.value
+        _isSheetMusicMode.value = entering
+        if (entering) {
+            dismissLookup()
+            cancelNoteWordSelection()
+            loadSheetMusicForCurrentHymn(forceReload = false)
+        } else {
+            sheetMusicJob?.cancel()
+            _isLoadingSheetMusic.value = false
+        }
+    }
+
+    fun retrySheetMusic() {
+        if (_chapter.value?.type != ContentType.HYMN) return
+        _isSheetMusicMode.value = true
+        loadSheetMusicForCurrentHymn(forceReload = true)
+    }
+
+    fun toggleSheetMusicPaperMode() {
+        _sheetMusicPaperMode.value = !_sheetMusicPaperMode.value
+    }
+
+    private fun loadSheetMusicForCurrentHymn(forceReload: Boolean) {
+        val targetId = _contentId.value
+        if (!forceReload && loadedSheetMusicContentId == targetId && _sheetMusicPages.value.isNotEmpty()) {
+            _sheetMusicError.value = null
+            _isLoadingSheetMusic.value = false
+            return
+        }
+        sheetMusicJob?.cancel()
+        if (loadedSheetMusicContentId != targetId || forceReload) {
+            _sheetMusicPages.value = emptyList()
+        }
+        _sheetMusicError.value = null
+        _isLoadingSheetMusic.value = true
+        sheetMusicJob = viewModelScope.launch {
+            when (val res = repository.loadHymnSheetMusic(targetId)) {
+                is SheetMusicLoadResult.Ready -> {
+                    if (_contentId.value == targetId) {
+                        loadedSheetMusicContentId = targetId
+                        _sheetMusicPages.value = res.pages
+                        _sheetMusicError.value = null
+                    }
+                }
+                is SheetMusicLoadResult.Unavailable -> {
+                    if (_contentId.value == targetId) {
+                        loadedSheetMusicContentId = null
+                        _sheetMusicPages.value = emptyList()
+                        _sheetMusicError.value = res.message
+                    }
+                }
+                is SheetMusicLoadResult.Error -> {
+                    if (_contentId.value == targetId) {
+                        loadedSheetMusicContentId = null
+                        _sheetMusicPages.value = emptyList()
+                        _sheetMusicError.value = res.message
+                    }
+                }
+            }
+            if (_contentId.value == targetId) {
+                _isLoadingSheetMusic.value = false
+            }
+        }
+    }
 }
 
 class ReaderScreen(
@@ -720,6 +826,15 @@ class ReaderScreen(
         val lookupEnabled by viewModel.lookupEnabled.collectAsState()
         val isLookingUp by viewModel.isLookingUp.collectAsState()
         val lookupResult by viewModel.lookupResult.collectAsState()
+        val isSheetMusicMode by viewModel.isSheetMusicMode.collectAsState()
+        val sheetMusicPages by viewModel.sheetMusicPages.collectAsState()
+        val isLoadingSheetMusic by viewModel.isLoadingSheetMusic.collectAsState()
+        val sheetMusicError by viewModel.sheetMusicError.collectAsState()
+        val sheetMusicPaperMode by viewModel.sheetMusicPaperMode.collectAsState()
+        val isHymn = chapter?.type == ContentType.HYMN
+        val activeSheetMusic = isHymn && isSheetMusicMode
+        var sheetZoomScale by remember(chapter?.id, activeSheetMusic) { mutableFloatStateOf(1.0f) }
+        val sheetScrollState = rememberScrollState()
         val keyboardOptionsFlow = rememberKeyboardOptions()
 
         val savedNoteAnchors = remember(chapterNotes) {
@@ -971,10 +1086,22 @@ class ReaderScreen(
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
                     .readerHorizontalSwipes(
-                        enabled = !isOverlayOpen && !isSelectingNoteWords,
+                        enabled = !isOverlayOpen && !isSelectingNoteWords && (!activeSheetMusic || sheetZoomScale <= 1.02f),
                         onEdgeSwipeBack = { goBack() },
-                        onSwipeRight = { goPrevPageOrChapter() },
-                        onSwipeLeft = { goNextPageOrChapter() },
+                        onSwipeRight = {
+                            if (activeSheetMusic) {
+                                chapter?.prevId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+                            } else {
+                                goPrevPageOrChapter()
+                            }
+                        },
+                        onSwipeLeft = {
+                            if (activeSheetMusic) {
+                                chapter?.nextId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+                            } else {
+                                goNextPageOrChapter()
+                            }
+                        },
                     )
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -1108,7 +1235,7 @@ class ReaderScreen(
                             }
                         }
 
-                        // Secondary Sub-header: Subtitle, Page/Scroll Toggle, and Font Size Toggle
+                        // Secondary Sub-header: Subtitle, Hymn Music/Lyrics Toggle, Page/Scroll & Font Size
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1116,6 +1243,7 @@ class ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val subText = when {
+                                activeSheetMusic -> "Pinch to zoom • 2× tap full"
                                 isLoadingLanguage -> "Loading ${currentLanguage.nativeName}..."
                                 pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() -> {
                                     val baseSub = chapter?.subtitle?.takeIf { it.isNotBlank() }
@@ -1135,31 +1263,110 @@ class ReaderScreen(
                                 modifier = Modifier.weight(1f)
                             )
 
-                            Box(
-                                modifier = Modifier
-                                    .padding(start = 8.dp)
-                                    .border(
-                                        width = 1.dp,
-                                        color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
-                                        shape = RoundedCornerShape(4.dp)
+                            if (activeSheetMusic) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.65f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable { viewModel.toggleSheetMusicMode() }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = "Lyrics",
+                                        variant = LightTextVariant.Detail
                                     )
-                                    .lightClickable { viewModel.togglePageMode(readCurrentPermille()) }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable { viewModel.toggleSheetMusicPaperMode() }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = if (sheetMusicPaperMode) "Dark" else "Paper",
+                                        variant = LightTextVariant.Detail
+                                    )
+                                }
+
+                                val zoomLabel = if (sheetZoomScale > 1.05f) {
+                                    String.format(java.util.Locale.US, "%.1f×", sheetZoomScale)
+                                } else {
+                                    "1×"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable {
+                                            sheetZoomScale = if (sheetZoomScale > 1.05f) 1.0f else 1.6f
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = zoomLabel,
+                                        variant = LightTextVariant.Detail
+                                    )
+                                }
+                            } else {
+                                if (isHymn) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 8.dp)
+                                            .border(
+                                                width = 1.dp,
+                                                color = LightThemeTokens.colors.content.copy(alpha = 0.7f),
+                                                shape = RoundedCornerShape(4.dp)
+                                            )
+                                            .lightClickable { viewModel.toggleSheetMusicMode() }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        LightText(
+                                            text = "Music",
+                                            variant = LightTextVariant.Detail
+                                        )
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable { viewModel.togglePageMode(readCurrentPermille()) }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = pageMode.chipLabel,
+                                        variant = LightTextVariant.Detail
+                                    )
+                                }
+
                                 LightText(
-                                    text = pageMode.chipLabel,
-                                    variant = LightTextVariant.Detail
+                                    text = fontSize.displayLabel,
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier
+                                        .padding(start = 10.dp)
+                                        .lightClickable { viewModel.cycleFontSize(readCurrentPermille()) }
                                 )
                             }
-
-                            LightText(
-                                text = fontSize.displayLabel,
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier
-                                    .padding(start = 10.dp)
-                                    .lightClickable { viewModel.cycleFontSize(readCurrentPermille()) }
-                            )
                         }
 
                         languageNotice?.let { notice ->
@@ -1188,8 +1395,34 @@ class ReaderScreen(
                         }
                     }
 
-                    // Reading Content Surface (Continuous Scroll OR Book-Style Pages)
-                    Box(
+                    // Reading Content Surface (Hymn Sheet Music OR Continuous Scroll OR Book-Style Pages)
+                    if (activeSheetMusic) {
+                        val currentChapter = chapter
+                        HymnSheetMusicViewer(
+                            pages = sheetMusicPages,
+                            isLoading = isLoadingSheetMusic,
+                            errorMessage = sheetMusicError,
+                            paperMode = sheetMusicPaperMode,
+                            isFullScreen = isFullScreen,
+                            zoomScale = sheetZoomScale,
+                            onZoomScaleChange = { sheetZoomScale = it },
+                            scrollState = sheetScrollState,
+                            prevLabel = currentChapter?.prevLabel,
+                            nextLabel = currentChapter?.nextLabel,
+                            onPrevHymn = currentChapter?.prevId?.let { prevId ->
+                                { viewModel.loadContent(prevId, explicitScrollPermille = 0) }
+                            },
+                            onNextHymn = currentChapter?.nextId?.let { nextId ->
+                                { viewModel.loadContent(nextId, explicitScrollPermille = 0) }
+                            },
+                            onDoubleTap = { viewModel.toggleFullScreen() },
+                            onRetry = { viewModel.retrySheetMusic() },
+                            onSwitchToLyrics = { viewModel.toggleSheetMusicMode() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    } else Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -1382,8 +1615,8 @@ class ReaderScreen(
                         }
                     }
 
-                    // Quiet Bottom Page Bar in Paged Mode (hidden automatically in Full Screen)
-                    if (!isFullScreen && pageMode == ReaderPageMode.PAGED && chapter != null) {
+                    // Quiet Bottom Page Bar in Paged Mode (hidden in Full Screen & Sheet Music Mode)
+                    if (!isFullScreen && !activeSheetMusic && pageMode == ReaderPageMode.PAGED && chapter != null) {
                         val canGoBack = currentPageIdx > 0 || chapter?.prevId != null
                         val canGoForward = (pages.isNotEmpty() && currentPageIdx < pages.lastIndex) || chapter?.nextId != null
                         Row(

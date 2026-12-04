@@ -645,6 +645,27 @@ class GospelRepository(
         )
     }
 
+    suspend fun loadHymnSheetMusic(contentId: String): SheetMusicLoadResult = withContext(Dispatchers.IO) {
+        val dir = appFilesDir
+            ?: return@withContext SheetMusicLoadResult.Error("Storage unavailable for sheet music.")
+        ensureHymnsLoaded()
+        val synced = database.hymnDao().getAllSyncedHymnsSync()
+        val hymn = HymnsData.findHymnByContentId(contentId, synced)
+            ?: return@withContext SheetMusicLoadResult.Unavailable("Hymn not found.")
+        HymnSheetMusicService.loadAndRenderSheetMusic(dir, hymn)
+    }
+
+    fun countCachedSheetMusic(hymns: List<HymnItem>): Int =
+        HymnSheetMusicService.countCached(appFilesDir, hymns)
+
+    suspend fun downloadAllSheetMusic(
+        hymns: List<HymnItem>,
+        onProgress: (done: Int, total: Int) -> Unit,
+    ): BatchSheetMusicResult = withContext(Dispatchers.IO) {
+        val dir = appFilesDir ?: return@withContext BatchSheetMusicResult(0, 0, 0, hymns.size)
+        HymnSheetMusicService.downloadAllForBook(dir, hymns, onProgress)
+    }
+
     suspend fun getHandbookChapters(): List<HandbookChapterItem> = withContext(Dispatchers.IO) {
         ensureHandbookLoaded()
         val synced = database.handbookDao().getAllSyncedChaptersSync()
