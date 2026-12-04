@@ -1225,4 +1225,95 @@ class GospelLibraryTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun sheetMusicReflowDetectsGrandStavesAndSplitsCleanlyAtBarlines() {
+        val w = 800
+        val h = 900
+        val buf = ByteArray(w * h) { 255.toByte() }
+        fun drawDark(x: Int, y: Int) {
+            if (x in 0 until w && y in 0 until h) buf[y * w + x] = 0
+        }
+        fun drawHLine(x0: Int, x1: Int, y: Int) {
+            for (x in x0..x1) drawDark(x, y)
+        }
+        fun drawVLine(x: Int, y0: Int, y1: Int) {
+            for (y in y0..y1) drawDark(x, y)
+        }
+        fun drawStaff(topY: Int) {
+            for (line in 0 until 5) {
+                drawHLine(40, 760, topY + line * 8)
+            }
+        }
+
+        // Title block (y = 20..55)
+        for (y in 25..45) drawHLine(240, 560, y)
+
+        // Two 4-measure grand-staff systems with lyrics between treble & bass
+        val barXs = listOf(210, 400, 590)
+        val systemStaffTops = listOf(
+            120 to 250, // System 1: treble 120..152, lyrics 180..220, bass 250..282
+            380 to 510, // System 2: treble 380..412, lyrics 440..480, bass 510..542
+        )
+        for ((trebleY, bassY) in systemStaffTops) {
+            drawStaff(trebleY)
+            drawStaff(bassY)
+            // Left & right system barlines
+            drawVLine(40, trebleY, bassY + 32)
+            drawVLine(760, trebleY, bassY + 32)
+            // Internal measure barlines across treble & bass
+            for (bx in barXs) {
+                drawVLine(bx, trebleY, trebleY + 32)
+                drawVLine(bx, bassY, bassY + 32)
+            }
+            // Lyrics ink between treble and bass (clean gaps at barlines!)
+            for (ly in (trebleY + 55)..(bassY - 25) step 14) {
+                drawHLine(80, 180, ly)
+                drawHLine(240, 360, ly)
+                drawHLine(430, 560, ly)
+                drawHLine(620, 730, ly)
+            }
+        }
+
+        // Footer credits block (y = 700..750 — realistic short text lines, not a 5-line staff)
+        for (y in 710..735 step 12) {
+            drawHLine(120, 260, y)
+            drawHLine(290, 440, y)
+            drawHLine(470, 580, y)
+        }
+
+        val luma: (Int, Int) -> Int = { x, y -> buf[y * w + x].toInt() and 0xFF }
+
+        // 2x Reflow: Title + 2 systems * 2 half-systems + Footer = 6 strips
+        val strips2x = com.thelightphone.gospellibrary.data.SheetMusicReflowAnalyzer.computeStrips(
+            width = w,
+            height = h,
+            pageIndex = 0,
+            splitsPerSystem = 2,
+            lumaAt = luma,
+        )
+        val music2x = strips2x.filter { !it.isFullWidthBlock }
+        assertEquals(4, music2x.size)
+        assertTrue(strips2x.first().isFullWidthBlock)
+        assertTrue(strips2x.last().isFullWidthBlock)
+        // First strip of each system should split right around barline x=400 (+ barPad)
+        assertTrue(music2x[0].isSystemStart && !music2x[0].isContinuation)
+        assertTrue(!music2x[1].isSystemStart && music2x[1].isContinuation)
+        assertTrue(music2x[0].srcRight in 400..412)
+        assertTrue(music2x[1].srcLeft in 388..400)
+        // Uniform virtual width across all musical strips
+        assertEquals(1, music2x.map { it.virtualWidthPx }.distinct().size)
+
+        // 3x XL Reflow: each 4-measure system splits at barlines 210, 400, 590 -> 4 strips/system = 8 music strips
+        val strips3x = com.thelightphone.gospellibrary.data.SheetMusicReflowAnalyzer.computeStrips(
+            width = w,
+            height = h,
+            pageIndex = 0,
+            splitsPerSystem = 3,
+            lumaAt = luma,
+        )
+        val music3x = strips3x.filter { !it.isFullWidthBlock }
+        assertTrue(music3x.size >= 6)
+        assertTrue(music3x.all { it.virtualWidthPx < music2x.first().virtualWidthPx })
+    }
 }

@@ -1,6 +1,7 @@
 package com.thelightphone.gospellibrary.ui
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -22,19 +23,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -43,14 +51,24 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.thelightphone.gospellibrary.data.SheetMusicReflowAnalyzer
+import com.thelightphone.gospellibrary.data.SheetMusicStrip
+import com.thelightphone.gospellibrary.data.SheetMusicViewMode
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightThemeColors
 import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal const val MIN_SHEET_ZOOM = 1.0f
 internal const val MAX_SHEET_ZOOM = 3.5f
@@ -67,10 +85,10 @@ private val SHEET_DARK_INVERT_FILTER = ColorFilter.colorMatrix(
 )
 
 /**
- * Displays crisp auto-cropped vector-rendered hymn sheet music pages stacked vertically,
- * fitted cleanly to the full Light Phone III screen width with smooth vertical scrolling,
- * pinch-to-zoom + pan, pure-black AMOLED inversion (or optional Paper mode), and double-tap
- * full-screen toggle.
+ * Displays crisp auto-cropped vector-rendered hymn sheet music with smart barline-aligned
+ * Reflow Zoom (2× half-systems & 3× measure groups that fit 100% of screen width for pure
+ * vertical scrolling while singing), Fit (1×), and optional free 2D Pan mode, plus pure-black
+ * AMOLED inversion (or Paper mode) and double-tap full-screen toggle.
  */
 @Composable
 internal fun HymnSheetMusicViewer(
@@ -79,6 +97,8 @@ internal fun HymnSheetMusicViewer(
     errorMessage: String?,
     paperMode: Boolean,
     isFullScreen: Boolean,
+    viewMode: SheetMusicViewMode,
+    onViewModeChange: (SheetMusicViewMode) -> Unit,
     zoomScale: Float,
     onZoomScaleChange: (Float) -> Unit,
     scrollState: ScrollState,
@@ -95,13 +115,66 @@ internal fun HymnSheetMusicViewer(
     val isDarkTheme = colors == LightThemeColors.Dark
     val useInvert = isDarkTheme && !paperMode
     val surfaceBg = if (paperMode) Color.White else colors.background
+    val inkColor = if (paperMode) Color.Black else colors.content
     val density = LocalDensity.current
 
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var panX by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(zoomScale, viewportWidthPx) {
-        if (zoomScale <= 1.02f) {
+    // Cache computed reflow strips per (pages, splitsPerSystem) on background dispatcher
+    var reflowStrips by remember(pages, viewMode.reflowSplitsPerSystem) {
+        mutableStateOf<List<SheetMusicStrip>?>(null)
+    }
+
+    LaunchedEffect(pages, viewMode) {
+        if (viewMode.isReflow && pages.isNotEmpty()) {
+            val splits = viewMode.reflowSplitsPerSystem
+            reflowStrips = withContext(Dispatchers.Default) {
+                SheetMusicReflowAnalyzer.analyzePages(pages, splits)
+            }
+        } else {
+            reflowStrips = null
+        }
+    }
+
+    // Preserve approximate vertical reading position when switching between Fit / 2× / 3× / Pan
+    var lastScrollFraction by remember(pages) { mutableFloatStateOf(0f) }
+    var previousMode by remember(pages) { mutableStateOf(viewMode) }
+
+    LaunchedEffect(scrollState, viewMode) {
+        snapshotFlow {
+            val maxV = scrollState.maxValue
+            if (viewMode == previousMode && maxV > 0) {
+                (scrollState.value.toFloat() / maxV.toFloat()).coerceIn(0f, 1f)
+            } else {
+                null
+            }
+        }.collect { frac ->
+            if (frac != null) {
+                lastScrollFraction = frac
+            }
+        }
+    }
+
+    LaunchedEffect(viewMode, reflowStrips) {
+        if (viewMode != previousMode) {
+            if (viewMode.isReflow && reflowStrips == null) return@LaunchedEffect
+            val targetFraction = lastScrollFraction
+            previousMode = viewMode
+            if (targetFraction > 0.01f) {
+                withFrameNanos { }
+                val settledMax = withTimeoutOrNull(600L) {
+                    snapshotFlow { scrollState.maxValue }.first { it > 0 }
+                } ?: scrollState.maxValue
+                if (settledMax > 0) {
+                    scrollState.scrollTo((targetFraction * settledMax).roundToInt().coerceIn(0, settledMax))
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(viewMode, zoomScale, viewportWidthPx) {
+        if (viewMode != SheetMusicViewMode.PAN || zoomScale <= 1.02f) {
             panX = 0f
         } else {
             val maxPan = (viewportWidthPx * (zoomScale - 1f) / 2f).coerceAtLeast(0f)
@@ -184,7 +257,8 @@ internal fun HymnSheetMusicViewer(
         }
 
         else -> {
-            val currentZoom = zoomScale.coerceIn(MIN_SHEET_ZOOM, MAX_SHEET_ZOOM)
+            val isPanMode = viewMode == SheetMusicViewMode.PAN
+            val currentZoom = if (isPanMode) zoomScale.coerceIn(MIN_SHEET_ZOOM, MAX_SHEET_ZOOM) else 1.0f
             val currentViewportW = viewportWidthPx
             val imageBitmaps = remember(pages) {
                 pages.map { it.asImageBitmap() }
@@ -199,12 +273,14 @@ internal fun HymnSheetMusicViewer(
                     .pointerInput(Unit) {
                         detectTapGestures(onDoubleTap = { onDoubleTap() })
                     }
-                    .pointerInput(currentZoom, currentViewportW) {
+                    .pointerInput(viewMode, currentZoom, currentViewportW) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
                             var workingScale = currentZoom
                             var workingPanX = panX
                             var isPinching = false
+                            var cumulativePinch = 1.0f
+                            var steppedThisGesture = false
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -215,23 +291,51 @@ internal fun HymnSheetMusicViewer(
                                     isPinching = true
                                     val zoomChange = event.calculateZoom()
                                     val pan = event.calculatePan()
-                                    val newScale = (workingScale * zoomChange)
-                                        .coerceIn(MIN_SHEET_ZOOM, MAX_SHEET_ZOOM)
-                                    val clampedScale = if (newScale < 1.04f) 1.0f else newScale
-                                    val maxPan = (currentViewportW * (clampedScale - 1f) / 2f).coerceAtLeast(0f)
-                                    workingScale = clampedScale
-                                    workingPanX = if (clampedScale <= 1.02f) {
-                                        0f
-                                    } else {
-                                        (workingPanX + pan.x).coerceIn(-maxPan, maxPan)
-                                    }
-                                    onZoomScaleChange(workingScale)
-                                    panX = workingPanX
-                                    if (abs(pan.y) > 0.5f) {
-                                        scrollState.dispatchRawDelta(-pan.y)
+
+                                    if (isPanMode) {
+                                        val newScale = (workingScale * zoomChange)
+                                            .coerceIn(MIN_SHEET_ZOOM, MAX_SHEET_ZOOM)
+                                        val clampedScale = if (newScale < 1.04f) 1.0f else newScale
+                                        val maxPan = (currentViewportW * (clampedScale - 1f) / 2f).coerceAtLeast(0f)
+                                        workingScale = clampedScale
+                                        workingPanX = if (clampedScale <= 1.02f) {
+                                            0f
+                                        } else {
+                                            (workingPanX + pan.x).coerceIn(-maxPan, maxPan)
+                                        }
+                                        onZoomScaleChange(workingScale)
+                                        panX = workingPanX
+                                        if (abs(pan.y) > 0.5f) {
+                                            scrollState.dispatchRawDelta(-pan.y)
+                                        }
+                                    } else if (!steppedThisGesture) {
+                                        // In Fit / Reflow modes, pinch smoothly steps between Fit <-> 2× <-> 3×
+                                        // so the sheet music always stays fitted & vertically scrollable!
+                                        cumulativePinch *= zoomChange
+                                        if (cumulativePinch >= 1.24f) {
+                                            val next = when (viewMode) {
+                                                SheetMusicViewMode.FIT -> SheetMusicViewMode.REFLOW_2X
+                                                SheetMusicViewMode.REFLOW_2X -> SheetMusicViewMode.REFLOW_3X
+                                                else -> viewMode
+                                            }
+                                            if (next != viewMode) {
+                                                onViewModeChange(next)
+                                            }
+                                            steppedThisGesture = true
+                                        } else if (cumulativePinch <= 0.80f) {
+                                            val prev = when (viewMode) {
+                                                SheetMusicViewMode.REFLOW_3X -> SheetMusicViewMode.REFLOW_2X
+                                                SheetMusicViewMode.REFLOW_2X -> SheetMusicViewMode.FIT
+                                                else -> viewMode
+                                            }
+                                            if (prev != viewMode) {
+                                                onViewModeChange(prev)
+                                            }
+                                            steppedThisGesture = true
+                                        }
                                     }
                                     event.changes.forEach { it.consume() }
-                                } else if (workingScale > 1.02f && !isPinching) {
+                                } else if (isPanMode && workingScale > 1.02f && !isPinching) {
                                     val change = event.changes.firstOrNull { it.pressed } ?: break
                                     val delta = change.positionChange()
                                     if (abs(delta.x) > 0.5f || abs(delta.y) > 0.5f) {
@@ -253,7 +357,6 @@ internal fun HymnSheetMusicViewer(
                 } else {
                     360.dp
                 }
-                val scaledWidthDp = baseWidthDp * currentZoom
 
                 Column(
                     modifier = Modifier
@@ -263,29 +366,96 @@ internal fun HymnSheetMusicViewer(
                 ) {
                     Spacer(modifier = Modifier.height(if (isFullScreen) 8.dp else 4.dp))
 
-                    pages.forEachIndexed { idx, bmp ->
-                        val img = imageBitmaps.getOrNull(idx) ?: return@forEachIndexed
-                        val aspect = bmp.height.toFloat() / bmp.width.coerceAtLeast(1).toFloat()
-                        val scaledHeightDp = scaledWidthDp * aspect
-                        Image(
-                            bitmap = img,
-                            contentDescription = "Sheet music page ${idx + 1}",
-                            contentScale = ContentScale.FillBounds,
-                            colorFilter = if (useInvert) SHEET_DARK_INVERT_FILTER else null,
-                            modifier = Modifier
-                                .requiredWidth(scaledWidthDp)
-                                .height(scaledHeightDp)
-                                .graphicsLayer {
-                                    translationX = panX
-                                },
-                        )
-                        if (idx < pages.lastIndex) {
-                            Spacer(modifier = Modifier.height(6.dp))
+                    val activeStrips = reflowStrips
+                    if (viewMode.isReflow && activeStrips != null) {
+                        val contentPadPx = with(density) { 4.dp.toPx() }
+                        val usableWidthPx = (viewportWidthPx.toFloat() - contentPadPx * 2f).coerceAtLeast(100f)
+
+                        activeStrips.forEachIndexed { idx, strip ->
+                            val img = imageBitmaps.getOrNull(strip.pageIndex) ?: return@forEachIndexed
+                            if (idx > 0) {
+                                when {
+                                    strip.isSystemStart -> {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        HorizontalDivider(
+                                            color = inkColor.copy(alpha = 0.14f),
+                                            thickness = 0.5.dp,
+                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                    }
+                                    strip.isContinuation -> {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                    }
+                                    else -> {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                    }
+                                }
+                            }
+
+                            val scale = usableWidthPx / strip.virtualWidthPx.coerceAtLeast(1).toFloat()
+                            val drawWidthPx = (strip.srcWidth * scale).roundToInt().coerceAtLeast(1)
+                            val drawHeightPx = (strip.srcHeight * scale).roundToInt().coerceAtLeast(1)
+                            val stripHeightDp = with(density) { drawHeightPx.toDp() }
+                            val filter = if (useInvert) SHEET_DARK_INVERT_FILTER else null
+                            val continuationAccent = inkColor.copy(alpha = 0.28f)
+
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(stripHeightDp),
+                            ) {
+                                val offsetX = if (strip.isFullWidthBlock) {
+                                    ((size.width - drawWidthPx) / 2f).roundToInt().coerceAtLeast(0)
+                                } else {
+                                    contentPadPx.roundToInt()
+                                }
+                                drawImage(
+                                    image = img,
+                                    srcOffset = IntOffset(strip.srcLeft, strip.srcTop),
+                                    srcSize = IntSize(strip.srcWidth, strip.srcHeight),
+                                    dstOffset = IntOffset(offsetX, 0),
+                                    dstSize = IntSize(drawWidthPx, drawHeightPx),
+                                    colorFilter = filter,
+                                    filterQuality = FilterQuality.High,
+                                )
+                                // Subtle left continuation bar so your eye instantly links halves of the same line
+                                if (strip.isContinuation) {
+                                    val barW = 2.dp.toPx()
+                                    val insetY = size.height * 0.14f
+                                    drawRect(
+                                        color = continuationAccent,
+                                        topLeft = Offset(0f, insetY),
+                                        size = Size(barW, size.height - insetY * 2f),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val scaledWidthDp = baseWidthDp * currentZoom
+                        pages.forEachIndexed { idx, bmp ->
+                            val img = imageBitmaps.getOrNull(idx) ?: return@forEachIndexed
+                            val aspect = bmp.height.toFloat() / bmp.width.coerceAtLeast(1).toFloat()
+                            val scaledHeightDp = scaledWidthDp * aspect
+                            Image(
+                                bitmap = img,
+                                contentDescription = "Sheet music page ${idx + 1}",
+                                contentScale = ContentScale.FillBounds,
+                                colorFilter = if (useInvert) SHEET_DARK_INVERT_FILTER else null,
+                                modifier = Modifier
+                                    .requiredWidth(scaledWidthDp)
+                                    .height(scaledHeightDp)
+                                    .graphicsLayer {
+                                        translationX = panX
+                                    },
+                            )
+                            if (idx < pages.lastIndex) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
                         }
                     }
 
                     if (!isFullScreen && (onPrevHymn != null || onNextHymn != null)) {
-                        val footerColor = if (paperMode) Color.Black else colors.content
                         val sidePadDp = 1.5f.gridUnitsAsDp()
                         Spacer(modifier = Modifier.height(14.dp))
                         Row(
@@ -298,7 +468,7 @@ internal fun HymnSheetMusicViewer(
                                 LightText(
                                     text = "← ${prevLabel ?: "Prev"}",
                                     variant = LightTextVariant.Detail,
-                                    color = footerColor.copy(alpha = 0.72f),
+                                    color = inkColor.copy(alpha = 0.72f),
                                     modifier = Modifier
                                         .weight(1f)
                                         .lightClickable { onPrevHymn() },
@@ -310,7 +480,7 @@ internal fun HymnSheetMusicViewer(
                                 LightText(
                                     text = "${nextLabel ?: "Next"} →",
                                     variant = LightTextVariant.Detail,
-                                    color = footerColor.copy(alpha = 0.72f),
+                                    color = inkColor.copy(alpha = 0.72f),
                                     modifier = Modifier.lightClickable { onNextHymn() },
                                 )
                             }

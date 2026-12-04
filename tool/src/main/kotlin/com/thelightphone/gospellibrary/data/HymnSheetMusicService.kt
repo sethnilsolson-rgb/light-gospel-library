@@ -57,9 +57,9 @@ object HymnSheetMusicService {
     private const val CHURCH_API_BASE =
         "https://www.churchofjesuschrist.org/study/api/v3/language-pages/type/content?lang=eng&uri="
     private const val CACHE_DIR_NAME = "sheet_music"
-    private const val MAX_RENDER_WIDTH_PX = 1440
-    private const val MAX_RENDER_SIDE_PX = 3600
-    private const val MAX_PAGE_PIXELS = 7_500_000L
+    private const val MAX_RENDER_WIDTH_PX = 1920
+    private const val MAX_RENDER_SIDE_PX = 4400
+    private const val MAX_PAGE_PIXELS = 10_500_000L
     private const val MIN_VALID_PDF_BYTES = 512L
 
     private sealed interface PdfDownloadResult {

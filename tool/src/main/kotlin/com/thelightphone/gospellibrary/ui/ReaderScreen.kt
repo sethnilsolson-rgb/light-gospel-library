@@ -60,6 +60,7 @@ import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.SheetMusicLoadResult
+import com.thelightphone.gospellibrary.data.SheetMusicViewMode
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.NoteEntity
@@ -870,7 +871,8 @@ class ReaderScreen(
         val sheetMusicPaperMode by viewModel.sheetMusicPaperMode.collectAsState()
         val isHymn = chapter?.type == ContentType.HYMN
         val activeSheetMusic = isHymn && isSheetMusicMode
-        var sheetZoomScale by remember(chapter?.id, activeSheetMusic) { mutableFloatStateOf(1.0f) }
+        var sheetViewMode by remember { mutableStateOf(SheetMusicViewMode.FIT) }
+        var sheetZoomScale by remember(chapter?.id, activeSheetMusic) { mutableFloatStateOf(1.6f) }
         val sheetScrollState = rememberScrollState()
         val keyboardOptionsFlow = rememberKeyboardOptions()
 
@@ -1126,7 +1128,8 @@ class ReaderScreen(
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
                     .readerHorizontalSwipes(
-                        enabled = !isOverlayOpen && !isSelectingNoteWords && (!activeSheetMusic || sheetZoomScale <= 1.02f),
+                        enabled = !isOverlayOpen && !isSelectingNoteWords &&
+                            (!activeSheetMusic || sheetViewMode != SheetMusicViewMode.PAN || sheetZoomScale <= 1.02f),
                         onEdgeSwipeBack = { goBack() },
                         onSwipeRight = {
                             if (activeSheetMusic) {
@@ -1309,7 +1312,12 @@ class ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val subText = when {
-                                activeSheetMusic -> "Pinch to zoom • 2× tap full"
+                                activeSheetMusic -> when (sheetViewMode) {
+                                    SheetMusicViewMode.PAN -> "Pinch & drag • 2× full"
+                                    SheetMusicViewMode.FIT -> "Pinch/tap zoom • 2× full"
+                                    SheetMusicViewMode.REFLOW_2X,
+                                    SheetMusicViewMode.REFLOW_3X -> "Reflow scroll • 2× full"
+                                }
                                 isLoadingLanguage -> "Loading ${currentLanguage.nativeName}..."
                                 pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() -> {
                                     val baseSub = chapter?.subtitle?.takeIf { it.isNotBlank() }
@@ -1364,27 +1372,102 @@ class ReaderScreen(
                                     )
                                 }
 
-                                val zoomLabel = if (sheetZoomScale > 1.05f) {
-                                    String.format(java.util.Locale.US, "%.1f×", sheetZoomScale)
+                                val isPanActive = sheetViewMode == SheetMusicViewMode.PAN
+                                val zoomLabel = if (isPanActive) {
+                                    if (sheetZoomScale > 1.05f) {
+                                        String.format(java.util.Locale.US, "%.1f×", sheetZoomScale)
+                                    } else {
+                                        "1×"
+                                    }
                                 } else {
-                                    "1×"
+                                    sheetViewMode.label
                                 }
+                                val isReflowActive = sheetViewMode.isReflow
                                 Box(
                                     modifier = Modifier
                                         .padding(start = 6.dp)
+                                        .background(
+                                            color = if (isReflowActive) {
+                                                LightThemeTokens.colors.content
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            shape = RoundedCornerShape(4.dp),
+                                        )
                                         .border(
                                             width = 1.dp,
-                                            color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
+                                            color = LightThemeTokens.colors.content.copy(
+                                                alpha = if (isReflowActive) 0.9f else 0.45f
+                                            ),
                                             shape = RoundedCornerShape(4.dp)
                                         )
                                         .lightClickable {
-                                            sheetZoomScale = if (sheetZoomScale > 1.05f) 1.0f else 1.6f
+                                            if (isPanActive) {
+                                                sheetZoomScale = when {
+                                                    sheetZoomScale < 1.35f -> 1.6f
+                                                    sheetZoomScale < 2.15f -> 2.4f
+                                                    else -> 1.0f
+                                                }
+                                            } else {
+                                                sheetViewMode = when (sheetViewMode) {
+                                                    SheetMusicViewMode.FIT -> SheetMusicViewMode.REFLOW_2X
+                                                    SheetMusicViewMode.REFLOW_2X -> SheetMusicViewMode.REFLOW_3X
+                                                    SheetMusicViewMode.REFLOW_3X -> SheetMusicViewMode.FIT
+                                                    SheetMusicViewMode.PAN -> SheetMusicViewMode.FIT
+                                                }
+                                            }
                                         }
                                         .padding(horizontal = 6.dp, vertical = 2.dp),
                                 ) {
                                     LightText(
                                         text = zoomLabel,
-                                        variant = LightTextVariant.Detail
+                                        variant = LightTextVariant.Detail,
+                                        color = if (isReflowActive) {
+                                            LightThemeTokens.colors.background
+                                        } else {
+                                            LightThemeTokens.colors.content
+                                        },
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .background(
+                                            color = if (isPanActive) {
+                                                LightThemeTokens.colors.content
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            shape = RoundedCornerShape(4.dp),
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(
+                                                alpha = if (isPanActive) 0.9f else 0.45f
+                                            ),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable {
+                                            if (isPanActive) {
+                                                sheetViewMode = SheetMusicViewMode.REFLOW_2X
+                                            } else {
+                                                if (sheetZoomScale < 1.15f) {
+                                                    sheetZoomScale = 1.6f
+                                                }
+                                                sheetViewMode = SheetMusicViewMode.PAN
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = "Pan",
+                                        variant = LightTextVariant.Detail,
+                                        color = if (isPanActive) {
+                                            LightThemeTokens.colors.background
+                                        } else {
+                                            LightThemeTokens.colors.content
+                                        },
                                     )
                                 }
                             } else {
@@ -1470,6 +1553,8 @@ class ReaderScreen(
                             errorMessage = sheetMusicError,
                             paperMode = sheetMusicPaperMode,
                             isFullScreen = isFullScreen,
+                            viewMode = sheetViewMode,
+                            onViewModeChange = { sheetViewMode = it },
                             zoomScale = sheetZoomScale,
                             onZoomScaleChange = { sheetZoomScale = it },
                             scrollState = sheetScrollState,
