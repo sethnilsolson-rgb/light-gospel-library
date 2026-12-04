@@ -1142,4 +1142,87 @@ class GospelLibraryTest {
             com.thelightphone.gospellibrary.data.HymnSheetMusicService.cacheFileName(sampleHymn),
         )
     }
+
+    @Test
+    fun bibleTranslationMappingHtmlCleanupAndRoundtripWork() {
+        val svc = com.thelightphone.gospellibrary.data.BibleTranslationService
+        // Canonical 1..66 mapping across OT (1..39) and NT (40..66)
+        assertTrue(svc.isBibleContentId("scripture/ot/gen/1"))
+        assertTrue(svc.isBibleContentId("scripture/nt/rev/22"))
+        assertTrue(!svc.isBibleContentId("scripture/bofm/1-ne/1"))
+        assertTrue(!svc.isBibleContentId("scripture/dc/sections/1"))
+        assertEquals(1, svc.bookNumberFor("ot", "gen"))
+        assertEquals(39, svc.bookNumberFor("ot", "mal"))
+        assertEquals(40, svc.bookNumberFor("nt", "matt"))
+        assertEquals(66, svc.bookNumberFor("nt", "rev"))
+        assertEquals(null, svc.bookNumberFor("bofm", "1-ne"))
+
+        // HTML / CSB footnote / entity stripping
+        assertEquals(
+            "In the beginning God created the heavens and the earth.",
+            svc.cleanVerseHtml("In the beginning <sup>ⓐ</sup> God created <i>the</i> heavens and the earth."),
+        )
+        assertEquals(
+            "The revelation of Jesus Christ",
+            svc.cleanVerseHtml(" The revelation of <sup>[1]</sup> Jesus Christ<br/>"),
+        )
+        assertEquals(
+            "He said, \"Let's go & see — it's good.\"",
+            svc.cleanVerseHtml("He said, &quot;Let&#39;s go &amp; see &mdash; it&apos;s good.&quot;</>"),
+        )
+
+        // Streaming JSON import -> per-book write -> chapter read -> removal
+        val tempRoot = java.nio.file.Files.createTempDirectory("bible_trans_test").toFile()
+        try {
+            val esv = com.thelightphone.gospellibrary.model.BibleTranslation.ESV
+            val esvDir = java.io.File(java.io.File(tempRoot, "bible_translations"), esv.id)
+            esvDir.mkdirs()
+
+            val sampleJson = """
+                [
+                  {"pk": 1, "book": 1, "chapter": 1, "verse": 1, "text": "In the beginning, God created the heavens and the earth."},
+                  {"pk": 2, "book": 1, "chapter": 1, "verse": 2, "text": "The earth was without form and void."},
+                  {"pk": 3, "book": 1, "chapter": 2, "verse": 1, "text": "Thus the heavens and the earth were finished."},
+                  {"pk": 4, "book": 40, "chapter": 1, "verse": 1, "text": " The book of the genealogy of Jesus Christ, <sup>[a]</sup> the son of David."},
+                  {"pk": 5, "book": 70, "chapter": 1, "verse": 1, "text": "Deuterocanonical book ignored cleanly."}
+                ]
+            """.trimIndent()
+
+            val stats = kotlinx.coroutines.runBlocking {
+                svc.parseAndWriteBooksFromJsonStream(sampleJson.byteInputStream(Charsets.UTF_8), esvDir)
+            }
+            assertEquals(2, stats.bookCount)
+            assertEquals(4, stats.verseCount)
+
+            // Before ready.ok marker exists, translation is not reported as downloaded
+            assertEquals(
+                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV),
+                svc.getDownloadedTranslations(tempRoot),
+            )
+
+            java.io.File(esvDir, "ready.ok").writeText("4\n", Charsets.UTF_8)
+            assertEquals(
+                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV, esv),
+                svc.getDownloadedTranslations(tempRoot),
+            )
+
+            val gen1 = svc.loadChapterVerses(tempRoot, esv, "ot", "gen", 1)
+            assertEquals(2, gen1?.size)
+            assertEquals(1, gen1?.get(0)?.number)
+            assertEquals("In the beginning, God created the heavens and the earth.", gen1?.get(0)?.text)
+            assertEquals(2, gen1?.get(1)?.number)
+
+            val matt1 = svc.loadChapterVerses(tempRoot, esv, "nt", "matt", 1)
+            assertEquals(1, matt1?.size)
+            assertEquals("The book of the genealogy of Jesus Christ, the son of David.", matt1?.get(0)?.text)
+
+            svc.removeTranslation(tempRoot, esv)
+            assertEquals(
+                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV),
+                svc.getDownloadedTranslations(tempRoot),
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

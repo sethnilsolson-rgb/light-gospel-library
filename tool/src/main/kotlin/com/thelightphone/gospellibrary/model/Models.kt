@@ -218,6 +218,114 @@ enum class GospelLanguage(
     }
 }
 
+enum class BibleTranslation(
+    val id: String,
+    val shortBadge: String,
+    val displayName: String,
+    val subtitle: String,
+    val remoteCode: String,
+    val approxSizeMb: String,
+    val isBuiltIn: Boolean = false,
+) {
+    KJV(
+        id = "kjv",
+        shortBadge = "KJV",
+        displayName = "King James Version",
+        subtitle = "Built-in LDS edition",
+        remoteCode = "",
+        approxSizeMb = "",
+        isBuiltIn = true,
+    ),
+    NRSV(
+        id = "nrsv",
+        shortBadge = "NRSV",
+        displayName = "New Revised Standard",
+        subtitle = "Scholarly modern translation",
+        remoteCode = "NRSVCE",
+        approxSizeMb = "~1.9 MB",
+    ),
+    ESV(
+        id = "esv",
+        shortBadge = "ESV",
+        displayName = "English Standard Version",
+        subtitle = "Word-for-word modern English",
+        remoteCode = "ESV",
+        approxSizeMb = "~2.4 MB",
+    ),
+    NLT(
+        id = "nlt",
+        shortBadge = "NLT",
+        displayName = "New Living Translation",
+        subtitle = "Clear, natural modern English",
+        remoteCode = "NLT",
+        approxSizeMb = "~1.8 MB",
+    ),
+    NKJV(
+        id = "nkjv",
+        shortBadge = "NKJV",
+        displayName = "New King James Version",
+        subtitle = "Modernized King James style",
+        remoteCode = "NKJV",
+        approxSizeMb = "~2.3 MB",
+    ),
+    NASB(
+        id = "nasb",
+        shortBadge = "NASB",
+        displayName = "New American Standard",
+        subtitle = "Literal word-for-word study",
+        remoteCode = "NASB",
+        approxSizeMb = "~1.6 MB",
+    ),
+    BSB(
+        id = "bsb",
+        shortBadge = "BSB",
+        displayName = "Berean Standard Bible",
+        subtitle = "Clean, modern open translation",
+        remoteCode = "BSB",
+        approxSizeMb = "~1.5 MB",
+    ),
+    CSB(
+        id = "csb",
+        shortBadge = "CSB",
+        displayName = "Christian Standard Bible",
+        subtitle = "Balanced clarity & accuracy",
+        remoteCode = "CSB17",
+        approxSizeMb = "~2.5 MB",
+    ),
+    RSV(
+        id = "rsv",
+        shortBadge = "RSV",
+        displayName = "Revised Standard Version",
+        subtitle = "Classic 20th-century revision",
+        remoteCode = "RSV",
+        approxSizeMb = "~1.6 MB",
+    ),
+    AMP(
+        id = "amp",
+        shortBadge = "AMP",
+        displayName = "Amplified Bible",
+        subtitle = "Expanded word meanings inline",
+        remoteCode = "AMP",
+        approxSizeMb = "~2.1 MB",
+    ),
+    MSG(
+        id = "msg",
+        shortBadge = "MSG",
+        displayName = "The Message",
+        subtitle = "Contemporary paraphrase",
+        remoteCode = "MSG",
+        approxSizeMb = "~1.7 MB",
+    );
+
+    companion object {
+        fun fromId(id: String?): BibleTranslation =
+            entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: KJV
+
+        val downloadable: List<BibleTranslation>
+            get() = entries.filter { !it.isBuiltIn }
+    }
+}
+
 data class WordLookupMatch(
     val headword: String,
     val reading: String = "",

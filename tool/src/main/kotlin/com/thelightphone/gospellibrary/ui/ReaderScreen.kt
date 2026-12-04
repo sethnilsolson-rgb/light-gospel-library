@@ -57,11 +57,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.SheetMusicLoadResult
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.NoteEntity
+import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentType
 import com.thelightphone.gospellibrary.model.GospelLanguage
@@ -196,6 +198,11 @@ class ReaderViewModel(
     private val _currentLanguage = MutableStateFlow(GospelLanguage.ENG)
     val currentLanguage: StateFlow<GospelLanguage> = _currentLanguage.asStateFlow()
 
+    val availableBibleTranslations: StateFlow<List<BibleTranslation>> =
+        repository.downloadedBibleTranslations
+    val activeBibleTranslation: StateFlow<BibleTranslation> =
+        repository.activeBibleTranslation
+
     private val _isLoadingLanguage = MutableStateFlow(false)
     val isLoadingLanguage: StateFlow<Boolean> = _isLoadingLanguage.asStateFlow()
 
@@ -300,6 +307,7 @@ class ReaderViewModel(
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
+        repository.refreshDownloadedBibleTranslations()
 
         languagesJob?.cancel()
         languagesJob = viewModelScope.launch {
@@ -340,6 +348,7 @@ class ReaderViewModel(
     fun loadContent(
         id: String,
         language: GospelLanguage = _currentLanguage.value,
+        bibleTranslation: BibleTranslation = activeBibleTranslation.value,
         explicitScrollPermille: Int? = null,
         saveCurrentScroll: Boolean = true,
     ) {
@@ -382,7 +391,7 @@ class ReaderViewModel(
             if (isNonEnglish) {
                 _isLoadingLanguage.value = true
             }
-            val loaded = repository.getContentInLanguage(id, language.code)
+            val loaded = repository.getContentInLanguage(id, language.code, bibleTranslation)
             _isLoadingLanguage.value = false
 
             val resolvedChapter = if (loaded != null) {
@@ -391,7 +400,7 @@ class ReaderViewModel(
                 // Gracefully fall back to built-in English while offline if chapter isn't cached yet
                 _languageNotice.value =
                     "${language.nativeName} chapter isn't cached offline yet. Connect to internet once or pre-download in Settings."
-                repository.getContentInLanguage(id, GospelLanguage.ENG.code)
+                repository.getContentInLanguage(id, GospelLanguage.ENG.code, bibleTranslation)
             } else {
                 null
             }
@@ -475,6 +484,32 @@ class ReaderViewModel(
         loadContent(
             id = _contentId.value,
             language = nextLang,
+            explicitScrollPermille = keepPermille,
+            saveCurrentScroll = false,
+        )
+    }
+
+    fun cycleBibleTranslation() {
+        val list = availableBibleTranslations.value
+        if (list.size <= 1) return
+        val currentId = _contentId.value
+        if (!BibleTranslationService.isBibleContentId(currentId)) return
+
+        val keepPermille = currentScrollPermille
+        val nextTranslation = if (_currentLanguage.value != GospelLanguage.ENG) {
+            // Returning from a non-English language shows the currently active English Bible translation first
+            _currentLanguage.value = GospelLanguage.ENG
+            viewModelScope.launch { repository.setActiveLanguage(GospelLanguage.ENG.code) }
+            activeBibleTranslation.value
+        } else {
+            val currentIdx = list.indexOf(activeBibleTranslation.value).coerceAtLeast(0)
+            list[(currentIdx + 1) % list.size]
+        }
+        repository.setActiveBibleTranslation(nextTranslation)
+        loadContent(
+            id = currentId,
+            language = GospelLanguage.ENG,
+            bibleTranslation = nextTranslation,
             explicitScrollPermille = keepPermille,
             saveCurrentScroll = false,
         )
@@ -821,6 +856,8 @@ class ReaderScreen(
         val isFullScreen by viewModel.isFullScreen.collectAsState()
         val availableLanguages by viewModel.availableLanguages.collectAsState()
         val currentLanguage by viewModel.currentLanguage.collectAsState()
+        val availableBibleTranslations by viewModel.availableBibleTranslations.collectAsState()
+        val activeBibleTranslation by viewModel.activeBibleTranslation.collectAsState()
         val isLoadingLanguage by viewModel.isLoadingLanguage.collectAsState()
         val languageNotice by viewModel.languageNotice.collectAsState()
         val lookupEnabled by viewModel.lookupEnabled.collectAsState()
@@ -1060,7 +1097,10 @@ class ReaderScreen(
         )
 
         val haptics = LocalHapticFeedback.current
+        val isBibleChapter = chapter?.id?.let { BibleTranslationService.isBibleContentId(it) } == true
+        val showBibleTranslationToggle = isBibleChapter && availableBibleTranslations.size > 1
         val showLanguageToggle = availableLanguages.size > 1
+        val showCustomTitleRow = showBibleTranslationToggle || showLanguageToggle
         val isOverlayOpen = heldWord != null || isLookingUp || lookupResult != null
 
         LaunchedEffect(composingNote) {
@@ -1148,7 +1188,7 @@ class ReaderScreen(
                             thickness = 1.dp,
                         )
                     } else if (!isFullScreen) {
-                        // Top Bar with optional seamless Language Toggle right up by the title ("1 Nephi 2")
+                        // Top Bar with optional Bible Translation Toggle (left) and Language Toggle (right) beside the chapter title
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1159,7 +1199,7 @@ class ReaderScreen(
                                     icon = LightIcons.BACK,
                                     onClick = { goBack() }
                                 ),
-                                center = if (showLanguageToggle) {
+                                center = if (showCustomTitleRow) {
                                     null
                                 } else {
                                     LightTopBarCenter.Text(text = chapter?.title ?: "Reader")
@@ -1196,10 +1236,11 @@ class ReaderScreen(
                                 ),
                                 isForeground = isForeground,
                                 centerTitleForMeasure = chapter?.title ?: "Reader",
-                                centerExtraWidthDp = if (showLanguageToggle) 44.dp else 0.dp,
+                                centerExtraWidthDp = (if (showBibleTranslationToggle) 54.dp else 0.dp) +
+                                    (if (showLanguageToggle) 44.dp else 0.dp),
                             )
 
-                            if (showLanguageToggle) {
+                            if (showCustomTitleRow) {
                                 Row(
                                     modifier = Modifier
                                         .align(Alignment.Center)
@@ -1207,6 +1248,29 @@ class ReaderScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center,
                                 ) {
+                                    if (showBibleTranslationToggle) {
+                                        val isEnglishActive = currentLanguage == GospelLanguage.ENG
+                                        Box(
+                                            modifier = Modifier
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = LightThemeTokens.colors.content.copy(
+                                                        alpha = if (isEnglishActive) 0.85f else 0.45f
+                                                    ),
+                                                    shape = RoundedCornerShape(4.dp)
+                                                )
+                                                .lightClickable { viewModel.cycleBibleTranslation() }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            LightText(
+                                                text = activeBibleTranslation.shortBadge,
+                                                variant = LightTextVariant.Detail,
+                                                lighten = !isEnglishActive,
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
                                     LightText(
                                         text = chapter?.title ?: "Reader",
                                         variant = LightTextVariant.Fine,
@@ -1214,22 +1278,24 @@ class ReaderScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .border(
-                                                width = 1.dp,
-                                                color = LightThemeTokens.colors.content.copy(alpha = 0.85f),
-                                                shape = RoundedCornerShape(4.dp)
+                                    if (showLanguageToggle) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = LightThemeTokens.colors.content.copy(alpha = 0.85f),
+                                                    shape = RoundedCornerShape(4.dp)
+                                                )
+                                                .lightClickable { viewModel.cycleLanguage() }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            LightText(
+                                                text = currentLanguage.shortBadge,
+                                                variant = LightTextVariant.Detail
                                             )
-                                            .lightClickable { viewModel.cycleLanguage() }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        LightText(
-                                            text = currentLanguage.shortBadge,
-                                            variant = LightTextVariant.Detail
-                                        )
+                                        }
                                     }
                                 }
                             }

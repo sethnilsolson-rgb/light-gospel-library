@@ -8,6 +8,7 @@ import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.db.SyncedHandbookChapterEntity
 import com.thelightphone.gospellibrary.db.SyncedHymnEntity
+import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.ComeFollowMeWeek
 import com.thelightphone.gospellibrary.model.ConferencePeriod
 import com.thelightphone.gospellibrary.model.ConferenceSessionGroup
@@ -75,6 +76,7 @@ class GospelRepository(
     private val userModifiedFontSize = AtomicBoolean(false)
     private val userModifiedShortcut1 = AtomicBoolean(false)
     private val userModifiedShortcut2 = AtomicBoolean(false)
+    private val userModifiedBibleTranslation = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
@@ -88,6 +90,14 @@ class GospelRepository(
     private val _homeShortcut2 = MutableStateFlow(HomeShortcut.DEFAULT_SECONDARY)
     val homeShortcut2: StateFlow<HomeShortcut> = _homeShortcut2.asStateFlow()
 
+    private val _downloadedBibleTranslations =
+        MutableStateFlow<List<BibleTranslation>>(listOf(BibleTranslation.KJV))
+    val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
+        _downloadedBibleTranslations.asStateFlow()
+
+    private val _activeBibleTranslation = MutableStateFlow(BibleTranslation.KJV)
+    val activeBibleTranslation: StateFlow<BibleTranslation> = _activeBibleTranslation.asStateFlow()
+
     private val _comeFollowMeWeeks = MutableStateFlow<List<ComeFollowMeWeek>>(emptyList())
     val comeFollowMeWeeks: StateFlow<List<ComeFollowMeWeek>> = _comeFollowMeWeeks.asStateFlow()
 
@@ -98,6 +108,7 @@ class GospelRepository(
             HandbookData.ensureBundledLoaded(assetStreamProvider)
             ComeFollowMeData.ensureLoaded(assetStreamProvider, appFilesDir)
             _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
+            refreshDownloadedBibleTranslations()
             loadReaderPrefsFromDisk()
         }
     }
@@ -108,6 +119,7 @@ class GospelRepository(
             ioScope.launch {
                 ComeFollowMeData.ensureLoaded(assetStreamProvider, dir)
                 _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
+                refreshDownloadedBibleTranslations()
                 loadReaderPrefsFromDisk()
             }
         }
@@ -138,6 +150,15 @@ class GospelRepository(
                             "homeShortcut2" -> if (!userModifiedShortcut2.get()) {
                                 _homeShortcut2.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_SECONDARY)
                             }
+                            "bibleTranslation" -> if (!userModifiedBibleTranslation.get()) {
+                                val parsed = BibleTranslation.fromId(value)
+                                _activeBibleTranslation.value =
+                                    if (BibleTranslationService.isDownloaded(appFilesDir, parsed)) {
+                                        parsed
+                                    } else {
+                                        BibleTranslation.KJV
+                                    }
+                            }
                         }
                     }
                 }
@@ -150,6 +171,7 @@ class GospelRepository(
         size: ReaderFontSize,
         shortcut1: HomeShortcut,
         shortcut2: HomeShortcut,
+        bibleTranslation: BibleTranslation,
     ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
@@ -161,6 +183,7 @@ class GospelRepository(
                         append("fontSize=").append(size.name).append('\n')
                         append("homeShortcut1=").append(shortcut1.serialize()).append('\n')
                         append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
+                        append("bibleTranslation=").append(bibleTranslation.id).append('\n')
                     },
                     Charsets.UTF_8,
                 )
@@ -173,7 +196,49 @@ class GospelRepository(
         val sizeSnapshot = _fontSize.value
         val s1Snapshot = _homeShortcut1.value
         val s2Snapshot = _homeShortcut2.value
-        ioScope.launch { saveReaderPrefsToDisk(modeSnapshot, sizeSnapshot, s1Snapshot, s2Snapshot) }
+        val bibleSnapshot = _activeBibleTranslation.value
+        ioScope.launch {
+            saveReaderPrefsToDisk(modeSnapshot, sizeSnapshot, s1Snapshot, s2Snapshot, bibleSnapshot)
+        }
+    }
+
+    fun refreshDownloadedBibleTranslations() {
+        val downloaded = BibleTranslationService.getDownloadedTranslations(appFilesDir)
+        _downloadedBibleTranslations.value = downloaded
+        if (_activeBibleTranslation.value !in downloaded) {
+            _activeBibleTranslation.value = BibleTranslation.KJV
+        }
+    }
+
+    fun setActiveBibleTranslation(translation: BibleTranslation) {
+        val resolved = if (BibleTranslationService.isDownloaded(appFilesDir, translation)) {
+            translation
+        } else {
+            BibleTranslation.KJV
+        }
+        userModifiedBibleTranslation.set(true)
+        _activeBibleTranslation.value = resolved
+        persistCurrentPrefsAsync()
+    }
+
+    suspend fun downloadBibleTranslation(
+        translation: BibleTranslation,
+        onProgress: (String) -> Unit,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val dir = appFilesDir ?: return@withContext Result.failure(IOException("Storage unavailable"))
+        val result = BibleTranslationService.downloadTranslation(dir, translation, onProgress)
+        refreshDownloadedBibleTranslations()
+        result
+    }
+
+    suspend fun removeBibleTranslation(translation: BibleTranslation) = withContext(Dispatchers.IO) {
+        if (translation.isBuiltIn) return@withContext
+        val wasActive = _activeBibleTranslation.value == translation
+        BibleTranslationService.removeTranslation(appFilesDir, translation)
+        refreshDownloadedBibleTranslations()
+        if (wasActive) {
+            setActiveBibleTranslation(BibleTranslation.KJV)
+        }
     }
 
     fun setPageMode(mode: ReaderPageMode) {
@@ -779,10 +844,44 @@ class GospelRepository(
      * English loads immediately from bundled assets/Room; other languages load from local
      * Room cache if available, or fetch & cache permanently from churchofjesuschrist.org.
      */
-    suspend fun getContentInLanguage(contentId: String, langCode: String): ContentChapter? =
+    suspend fun getContentInLanguage(
+        contentId: String,
+        langCode: String,
+        bibleTranslation: BibleTranslation = _activeBibleTranslation.value,
+    ): ContentChapter? =
         withContext(Dispatchers.IO) {
             val baseEnglish = getEnglishContent(contentId) ?: return@withContext null
             if (langCode == GospelLanguage.ENG.code) {
+                if (bibleTranslation != BibleTranslation.KJV &&
+                    BibleTranslationService.isBibleContentId(contentId)
+                ) {
+                    val parts = contentId.split("/")
+                    if (parts.size == 4) {
+                        val volumeId = parts[1]
+                        val bookId = parts[2]
+                        val chapterNum = parts[3].toIntOrNull() ?: 1
+                        val altVerses = BibleTranslationService.loadChapterVerses(
+                            filesDir = appFilesDir,
+                            translation = bibleTranslation,
+                            volumeId = volumeId,
+                            bookId = bookId,
+                            chapterNum = chapterNum,
+                        )
+                        if (!altVerses.isNullOrEmpty()) {
+                            val baseSub = baseEnglish.subtitle?.takeIf { it.isNotBlank() }
+                            val sub = if (baseSub != null) {
+                                "${bibleTranslation.shortBadge} • $baseSub"
+                            } else {
+                                bibleTranslation.shortBadge
+                            }
+                            return@withContext baseEnglish.copy(
+                                verses = altVerses,
+                                subtitle = sub,
+                                langCode = GospelLanguage.ENG.code,
+                            )
+                        }
+                    }
+                }
                 return@withContext baseEnglish.copy(langCode = GospelLanguage.ENG.code)
             }
 

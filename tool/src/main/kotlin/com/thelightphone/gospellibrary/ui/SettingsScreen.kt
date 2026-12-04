@@ -23,6 +23,7 @@ import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
+import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HomeShortcut
 import com.thelightphone.gospellibrary.model.ReaderPageMode
@@ -65,6 +66,10 @@ class SettingsViewModel(
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
     val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
     val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
+    val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
+        repository.downloadedBibleTranslations
+    val activeBibleTranslation: StateFlow<BibleTranslation> =
+        repository.activeBibleTranslation
 
     private val _busyKey = MutableStateFlow<String?>(null)
     val busyKey: StateFlow<String?> = _busyKey.asStateFlow()
@@ -80,6 +85,7 @@ class SettingsViewModel(
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
+        repository.refreshDownloadedBibleTranslations()
 
         languagesJob?.cancel()
         languagesJob = viewModelScope.launch {
@@ -194,6 +200,46 @@ class SettingsViewModel(
     fun togglePageMode() {
         repository.setPageMode(pageMode.value.toggle())
     }
+
+    fun downloadBibleTranslation(translation: BibleTranslation) {
+        if (_busyKey.value != null) return
+        viewModelScope.launch {
+            _busyKey.value = "bible:${translation.id}"
+            _errorText.value = null
+            _progressText.value = "Connecting for ${translation.shortBadge}..."
+            try {
+                val result = repository.downloadBibleTranslation(translation) { progress ->
+                    _progressText.value = progress
+                }
+                result.onFailure {
+                    _errorText.value =
+                        "Couldn't download ${translation.displayName}. Check internet and try again."
+                }
+            } finally {
+                _busyKey.value = null
+                _progressText.value = null
+            }
+        }
+    }
+
+    fun removeBibleTranslation(translation: BibleTranslation) {
+        if (_busyKey.value != null) return
+        viewModelScope.launch {
+            _busyKey.value = "remove:bible:${translation.id}"
+            _errorText.value = null
+            _progressText.value = "Removing ${translation.shortBadge}..."
+            try {
+                repository.removeBibleTranslation(translation)
+            } finally {
+                _busyKey.value = null
+                _progressText.value = null
+            }
+        }
+    }
+
+    fun selectActiveBibleTranslation(translation: BibleTranslation) {
+        repository.setActiveBibleTranslation(translation)
+    }
 }
 
 class SettingsScreen(
@@ -253,11 +299,15 @@ class SettingsScreen(
         val pageMode by viewModel.pageMode.collectAsState()
         val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
         val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
+        val downloadedBibleTranslations by viewModel.downloadedBibleTranslations.collectAsState()
+        val activeBibleTranslation by viewModel.activeBibleTranslation.collectAsState()
         val busyKey by viewModel.busyKey.collectAsState()
         val progressText by viewModel.progressText.collectAsState()
         val errorText by viewModel.errorText.collectAsState()
 
         val isDark = themeColors == LightThemeColors.Dark
+        val downloadedBibleSet = downloadedBibleTranslations.toSet()
+        val availableBibleToAdd = BibleTranslation.downloadable.filter { it !in downloadedBibleSet }
         val engEntity = downloadedLanguages.firstOrNull { it.langCode == GospelLanguage.ENG.code }
         val nonEnglishDownloaded = downloadedLanguages
             .filter { it.langCode != GospelLanguage.ENG.code }
@@ -516,7 +566,135 @@ class SettingsScreen(
                             }
                         }
 
-                        // 3. DOWNLOADED LANGUAGES
+                        // 3. BIBLE TRANSLATIONS (Old & New Testament)
+                        LightText(
+                            text = "BIBLE TRANSLATIONS",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                        LightText(
+                            text = "Download offline translations for Old & New Testament. Tap the badge left of any Bible chapter title to switch.",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = rightPad, bottom = 10.dp)
+                        )
+
+                        downloadedBibleTranslations.forEach { translation ->
+                            val isActive = activeBibleTranslation == translation
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = rightPad, bottom = 10.dp)
+                                    .border(
+                                        width = 1.dp,
+                                        color = LightThemeTokens.colors.content.copy(
+                                            alpha = if (isActive) 0.9f else 0.35f
+                                        ),
+                                        shape = RoundedCornerShape(4.dp)
+                                    )
+                                    .lightClickable {
+                                        viewModel.selectActiveBibleTranslation(translation)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    LightText(
+                                        text = "${translation.displayName} [${translation.shortBadge}]",
+                                        variant = LightTextVariant.Subheading
+                                    )
+                                    LightText(
+                                        text = if (translation.isBuiltIn) {
+                                            translation.subtitle
+                                        } else {
+                                            "Saved offline • ${translation.subtitle}"
+                                        },
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                SettingsActionPill(
+                                    label = if (isActive) "Active" else "Use",
+                                    highlighted = isActive,
+                                    onClick = { viewModel.selectActiveBibleTranslation(translation) }
+                                )
+                                if (!translation.isBuiltIn) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    SettingsActionPill(
+                                        label = "Remove",
+                                        highlighted = false,
+                                        enabled = busyKey == null,
+                                        onClick = { viewModel.removeBibleTranslation(translation) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (availableBibleToAdd.isNotEmpty()) {
+                            LightText(
+                                text = "ADD A BIBLE TRANSLATION",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+                            )
+
+                            availableBibleToAdd.forEach { translation ->
+                                val isThisBusy = busyKey == "bible:${translation.id}"
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = rightPad, bottom = 10.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(alpha = 0.35f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            LightText(
+                                                text = "${translation.displayName} [${translation.shortBadge}]",
+                                                variant = LightTextVariant.Subheading
+                                            )
+                                            LightText(
+                                                text = "${translation.subtitle} • ${translation.approxSizeMb}",
+                                                variant = LightTextVariant.Detail,
+                                                lighten = true,
+                                                modifier = Modifier.padding(top = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        SettingsActionPill(
+                                            label = if (isThisBusy) "..." else "Download",
+                                            highlighted = !isThisBusy,
+                                            enabled = busyKey == null,
+                                            onClick = {
+                                                viewModel.downloadBibleTranslation(translation)
+                                            }
+                                        )
+                                    }
+
+                                    if (isThisBusy && progressText != null) {
+                                        LightText(
+                                            text = progressText!!,
+                                            variant = LightTextVariant.Detail,
+                                            modifier = Modifier.padding(top = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // 4. DOWNLOADED LANGUAGES
                         if (nonEnglishDownloaded.isNotEmpty()) {
                             LightText(
                                 text = "DOWNLOADED LANGUAGES",
