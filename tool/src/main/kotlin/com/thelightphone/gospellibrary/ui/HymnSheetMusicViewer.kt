@@ -106,6 +106,7 @@ internal fun HymnSheetMusicViewer(
     nextLabel: String?,
     onPrevHymn: (() -> Unit)?,
     onNextHymn: (() -> Unit)?,
+    onSingleTap: () -> Unit = {},
     onDoubleTap: () -> Unit,
     onRetry: () -> Unit,
     onSwitchToLyrics: () -> Unit,
@@ -271,7 +272,10 @@ internal fun HymnSheetMusicViewer(
                     .clipToBounds()
                     .onSizeChanged { viewportWidthPx = it.width }
                     .pointerInput(Unit) {
-                        detectTapGestures(onDoubleTap = { onDoubleTap() })
+                        detectTapGestures(
+                            onTap = { onSingleTap() },
+                            onDoubleTap = { onDoubleTap() },
+                        )
                     }
                     .pointerInput(viewMode, currentZoom, currentViewportW) {
                         awaitEachGesture {

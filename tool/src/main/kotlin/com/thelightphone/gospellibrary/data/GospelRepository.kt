@@ -77,12 +77,16 @@ class GospelRepository(
     private val userModifiedShortcut1 = AtomicBoolean(false)
     private val userModifiedShortcut2 = AtomicBoolean(false)
     private val userModifiedBibleTranslation = AtomicBoolean(false)
+    private val userModifiedWheelControls = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
 
     private val _fontSize = MutableStateFlow(ReaderFontSize.REGULAR)
     val fontSize: StateFlow<ReaderFontSize> = _fontSize.asStateFlow()
+
+    private val _wheelControlsEnabled = MutableStateFlow(true)
+    val wheelControlsEnabled: StateFlow<Boolean> = _wheelControlsEnabled.asStateFlow()
 
     private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
     val homeShortcut1: StateFlow<HomeShortcut> = _homeShortcut1.asStateFlow()
@@ -100,6 +104,8 @@ class GospelRepository(
 
     private val _comeFollowMeWeeks = MutableStateFlow<List<ComeFollowMeWeek>>(emptyList())
     val comeFollowMeWeeks: StateFlow<List<ComeFollowMeWeek>> = _comeFollowMeWeeks.asStateFlow()
+
+    internal fun filesDirOrNull(): File? = appFilesDir
 
     init {
         ioScope.launch {
@@ -159,6 +165,9 @@ class GospelRepository(
                                         BibleTranslation.KJV
                                     }
                             }
+                            "wheelControls" -> if (!userModifiedWheelControls.get()) {
+                                _wheelControlsEnabled.value = value.trim().lowercase() != "false"
+                            }
                         }
                     }
                 }
@@ -172,6 +181,7 @@ class GospelRepository(
         shortcut1: HomeShortcut,
         shortcut2: HomeShortcut,
         bibleTranslation: BibleTranslation,
+        wheelControls: Boolean,
     ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
@@ -184,6 +194,7 @@ class GospelRepository(
                         append("homeShortcut1=").append(shortcut1.serialize()).append('\n')
                         append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
                         append("bibleTranslation=").append(bibleTranslation.id).append('\n')
+                        append("wheelControls=").append(wheelControls).append('\n')
                     },
                     Charsets.UTF_8,
                 )
@@ -197,9 +208,27 @@ class GospelRepository(
         val s1Snapshot = _homeShortcut1.value
         val s2Snapshot = _homeShortcut2.value
         val bibleSnapshot = _activeBibleTranslation.value
+        val wheelSnapshot = _wheelControlsEnabled.value
         ioScope.launch {
-            saveReaderPrefsToDisk(modeSnapshot, sizeSnapshot, s1Snapshot, s2Snapshot, bibleSnapshot)
+            saveReaderPrefsToDisk(
+                modeSnapshot,
+                sizeSnapshot,
+                s1Snapshot,
+                s2Snapshot,
+                bibleSnapshot,
+                wheelSnapshot,
+            )
         }
+    }
+
+    fun setWheelControlsEnabled(enabled: Boolean) {
+        userModifiedWheelControls.set(true)
+        _wheelControlsEnabled.value = enabled
+        persistCurrentPrefsAsync()
+    }
+
+    fun toggleWheelControls() {
+        setWheelControlsEnabled(!_wheelControlsEnabled.value)
     }
 
     fun refreshDownloadedBibleTranslations() {
@@ -324,6 +353,7 @@ class GospelRepository(
                 )
             )
         }
+        syncStudyMirrorAsync()
     }
 
     suspend fun toggleScrollBookmark(
@@ -358,25 +388,61 @@ class GospelRepository(
                 )
             )
         }
+        syncStudyMirrorAsync()
     }
 
     suspend fun deleteBookmark(bookmark: BookmarkEntity) {
         database.bookmarkDao().deleteBookmark(bookmark)
+        syncStudyMirrorAsync()
     }
 
     fun getNotesForContent(contentId: String): Flow<List<NoteEntity>> =
         database.noteDao().getNotesForContent(contentId)
 
+    suspend fun getAllBookmarksSync(): List<BookmarkEntity> = withContext(Dispatchers.IO) {
+        database.bookmarkDao().getAllBookmarksSync()
+    }
+
+    suspend fun getAllNotesSync(): List<NoteEntity> = withContext(Dispatchers.IO) {
+        database.noteDao().getAllNotesSync()
+    }
+
+    suspend fun importStudyBackup(dto: GospelStudyBackupDto): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val newBookmarks = GospelStudyBackup.filterNewBookmarks(
+            existing = database.bookmarkDao().getAllBookmarksSync(),
+            incoming = dto.bookmarks,
+        )
+        newBookmarks.forEach { database.bookmarkDao().insertBookmark(it) }
+
+        val newNotes = GospelStudyBackup.filterNewNotes(
+            existing = database.noteDao().getAllNotesSync(),
+            incoming = dto.notes,
+        )
+        newNotes.forEach { database.noteDao().insertNote(it) }
+
+        newBookmarks.size to newNotes.size
+    }
+
+    private fun syncStudyMirrorAsync() {
+        ioScope.launch {
+            GospelStudyBackup.syncSharedBackupMirror(this@GospelRepository)
+        }
+    }
+
     suspend fun saveNote(note: NoteEntity): Long = withContext(Dispatchers.IO) {
-        database.noteDao().insertNote(note)
+        val id = database.noteDao().insertNote(note)
+        syncStudyMirrorAsync()
+        id
     }
 
     suspend fun deleteNote(note: NoteEntity) = withContext(Dispatchers.IO) {
         database.noteDao().deleteNote(note)
+        syncStudyMirrorAsync()
     }
 
     suspend fun deleteNoteById(id: Long) = withContext(Dispatchers.IO) {
         database.noteDao().deleteNoteById(id)
+        syncStudyMirrorAsync()
     }
 
     suspend fun cleanupOctober2024() {
@@ -1067,6 +1133,8 @@ class GospelRepository(
 
         @Volatile
         private var instance: GospelRepository? = null
+
+        fun peekInstance(): GospelRepository? = instance
 
         fun getInstance(
             dbProvider: () -> GospelDatabase,

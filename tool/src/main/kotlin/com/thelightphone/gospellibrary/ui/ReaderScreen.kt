@@ -1,9 +1,11 @@
 package com.thelightphone.gospellibrary.ui
 
 import android.graphics.Bitmap
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,8 +94,10 @@ import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,8 +105,51 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+
+// Light Phone III hardware wheel key codes (matching LightDeviceKeys in LightOS)
+internal const val LIGHT_KEYCODE_ROTARY_TURN_UP = 317
+internal const val LIGHT_KEYCODE_ROTARY_TURN_DOWN = 318
+internal const val LIGHT_KEYCODE_ROTARY_BUTTON_PRESS = 319
+
+internal enum class WheelReaderAction {
+    NONE,
+    NEXT_PAGE,
+    SCROLL_UP,
+    SCROLL_DOWN,
+}
+
+/**
+ * Pure routing for Light Phone III's side brightness wheel:
+ * - In Pages mode (non-sheet-music): clicking the wheel in (`RotaryButtonPress`, 319) advances to
+ *   the next page/chapter; turning the wheel stays free for screen brightness.
+ * - In Scroll mode (or Sheet Music reflow/scroll): turning the wheel (`RotaryTurnUp` 317 /
+ *   `RotaryTurnDown` 318) smoothly scrolls up/down; clicking the wheel stays free for flashlight.
+ */
+internal fun resolveWheelReaderAction(
+    keyCode: Int,
+    wheelControlsEnabled: Boolean,
+    isPagedMode: Boolean,
+    isSheetMusic: Boolean,
+    isOverlayBlocked: Boolean,
+): WheelReaderAction {
+    if (!wheelControlsEnabled || isOverlayBlocked) return WheelReaderAction.NONE
+    val usePageClick = isPagedMode && !isSheetMusic
+    return if (usePageClick) {
+        when (keyCode) {
+            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> WheelReaderAction.NEXT_PAGE
+            else -> WheelReaderAction.NONE
+        }
+    } else {
+        when (keyCode) {
+            LIGHT_KEYCODE_ROTARY_TURN_UP -> WheelReaderAction.SCROLL_UP
+            LIGHT_KEYCODE_ROTARY_TURN_DOWN -> WheelReaderAction.SCROLL_DOWN
+            else -> WheelReaderAction.NONE
+        }
+    }
+}
 
 private const val RECENT_SCROLL_TTL_MS = 180_000L // 3 minutes brief flip-back memory
 private const val BOOKMARK_PROXIMITY_PERMILLE = 55 // ~5.5% of page height
@@ -189,6 +236,7 @@ class ReaderViewModel(
 
     val fontSize: StateFlow<ReaderFontSize> = repository.fontSize
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
+    val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
 
     private val _isFullScreen = MutableStateFlow(false)
     val isFullScreen: StateFlow<Boolean> = _isFullScreen.asStateFlow()
@@ -721,6 +769,10 @@ class ReaderViewModel(
         _isFullScreen.value = !_isFullScreen.value
     }
 
+    fun toggleWheelControls() {
+        repository.toggleWheelControls()
+    }
+
     fun toggleSheetMusicMode() {
         if (_chapter.value?.type != ContentType.HYMN) return
         val entering = !_isSheetMusicMode.value
@@ -797,6 +849,64 @@ class ReaderScreen(
 
     private val vibrator = sealedActivity.vibrator
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelActions = MutableSharedFlow<WheelReaderAction>(extraBufferCapacity = 32)
+
+    @Volatile
+    private var wheelControlsActive: Boolean = true
+
+    @Volatile
+    private var wheelPagedMode: Boolean = false
+
+    @Volatile
+    private var wheelSheetMusic: Boolean = false
+
+    @Volatile
+    private var wheelOverlayBlocked: Boolean = false
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val action = resolveWheelReaderAction(
+            keyCode = keyCode,
+            wheelControlsEnabled = wheelControlsActive,
+            isPagedMode = wheelPagedMode,
+            isSheetMusic = wheelSheetMusic,
+            isOverlayBlocked = wheelOverlayBlocked,
+        )
+        if (action == WheelReaderAction.NONE) return super.onKeyDown(keyCode, event)
+        // Only trigger page click on initial press (not key-hold repeats)
+        if (action != WheelReaderAction.NEXT_PAGE || event.repeatCount == 0) {
+            wheelActions.tryEmit(action)
+        }
+        return true
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        val action = resolveWheelReaderAction(
+            keyCode = keyCode,
+            wheelControlsEnabled = wheelControlsActive,
+            isPagedMode = wheelPagedMode,
+            isSheetMusic = wheelSheetMusic,
+            isOverlayBlocked = wheelOverlayBlocked,
+        )
+        if (action == WheelReaderAction.NONE) return super.onKeyMultiple(keyCode, repeatCount, event)
+        if (action == WheelReaderAction.SCROLL_UP || action == WheelReaderAction.SCROLL_DOWN) {
+            val steps = repeatCount.coerceIn(1, 6)
+            repeat(steps) { wheelActions.tryEmit(action) }
+        }
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        val action = resolveWheelReaderAction(
+            keyCode = keyCode,
+            wheelControlsEnabled = wheelControlsActive,
+            isPagedMode = wheelPagedMode,
+            isSheetMusic = wheelSheetMusic,
+            isOverlayBlocked = wheelOverlayBlocked,
+        )
+        if (action == WheelReaderAction.NONE) return super.onKeyUp(keyCode, event)
+        // Consume key-up so LightOS does not also trigger flashlight or brightness overlay
+        return true
+    }
 
     override fun willShow() {
         super.willShow()
@@ -854,7 +964,10 @@ class ReaderScreen(
         val pendingScrollRestore by viewModel.pendingScrollRestore.collectAsState()
         val fontSize by viewModel.fontSize.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
+        val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val isFullScreen by viewModel.isFullScreen.collectAsState()
+        var showFullScreenHud by remember { mutableStateOf(false) }
+        var hudBattery by remember { mutableStateOf<BatteryStatus?>(null) }
         val availableLanguages by viewModel.availableLanguages.collectAsState()
         val currentLanguage by viewModel.currentLanguage.collectAsState()
         val availableBibleTranslations by viewModel.availableBibleTranslations.collectAsState()
@@ -1105,6 +1218,82 @@ class ReaderScreen(
         val showCustomTitleRow = showBibleTranslationToggle || showLanguageToggle
         val isOverlayOpen = heldWord != null || isLookingUp || lookupResult != null
 
+        // Sync live reader mode flags for synchronous hardware wheel routing
+        wheelControlsActive = wheelControlsEnabled
+        wheelPagedMode = pageMode == ReaderPageMode.PAGED
+        wheelSheetMusic = activeSheetMusic
+        wheelOverlayBlocked = isOverlayOpen || isSelectingNoteWords || composingNote != null
+
+        LaunchedEffect(isFullScreen, isOverlayOpen, isSelectingNoteWords) {
+            if (!isFullScreen || isOverlayOpen || isSelectingNoteWords) {
+                showFullScreenHud = false
+            }
+        }
+
+        LaunchedEffect(showFullScreenHud) {
+            if (showFullScreenHud) {
+                hudBattery = withContext(Dispatchers.IO) { BatteryStatusReader.readNow() }
+            }
+        }
+
+        val wheelScrollStepPx = with(density) { 88.dp.toPx() }
+        val latestGoNext by rememberUpdatedState(::goNextPageOrChapter)
+        val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
+        LaunchedEffect(Unit) {
+            wheelActions.collect { action ->
+                when (action) {
+                    WheelReaderAction.NEXT_PAGE -> {
+                        runCatching { vibrator.click() }
+                        latestGoNext()
+                    }
+                    WheelReaderAction.SCROLL_UP -> {
+                        val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
+                        target.scrollBy(-wheelScrollStepPx)
+                    }
+                    WheelReaderAction.SCROLL_DOWN -> {
+                        val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
+                        target.scrollBy(wheelScrollStepPx)
+                    }
+                    WheelReaderAction.NONE -> Unit
+                }
+            }
+        }
+
+        val toggleCurrentBookmark: () -> Unit = {
+            val currentChapter = chapter
+            if (currentChapter != null) {
+                if (pageMode == ReaderPageMode.PAGED) {
+                    val curPage = pages.getOrNull(currentPageIdx)
+                    viewModel.toggleBookmark(
+                        scrollPermille = readCurrentPermille(),
+                        visibleVerseNumber = curPage?.firstVerseNumber,
+                        visibleSnippet = curPage?.previewSnippet,
+                    )
+                } else {
+                    val visibleIdx = verseOffsets.entries
+                        .filter { it.value <= scrollState.value + 60 }
+                        .maxByOrNull { it.value }
+                        ?.key
+                        ?: verseOffsets.entries
+                            .minByOrNull { abs(it.value - scrollState.value) }
+                            ?.key
+                        ?: 0
+                    val visibleVerse = currentChapter.verses.getOrNull(visibleIdx)
+                    viewModel.toggleBookmark(
+                        scrollPermille = readCurrentPermille(),
+                        visibleVerseNumber = visibleVerse?.number,
+                        visibleSnippet = visibleVerse?.text,
+                    )
+                }
+            }
+        }
+
+        val onFullScreenSingleTap: () -> Unit = {
+            if (isFullScreen && !isOverlayOpen && !isSelectingNoteWords) {
+                showFullScreenHud = !showFullScreenHud
+            }
+        }
+
         LaunchedEffect(composingNote) {
             val activeComposing = composingNote ?: return@LaunchedEffect
             editReaderNote(
@@ -1210,32 +1399,7 @@ class ReaderScreen(
                                 rightButton = LightBarButton.Icon(
                                     painter = bookmarkPainter,
                                     contentDescription = if (isBookmarked) "Bookmarked" else "Bookmark",
-                                    onClick = {
-                                        val currentChapter = chapter ?: return@Icon
-                                        if (pageMode == ReaderPageMode.PAGED) {
-                                            val curPage = pages.getOrNull(currentPageIdx)
-                                            viewModel.toggleBookmark(
-                                                scrollPermille = readCurrentPermille(),
-                                                visibleVerseNumber = curPage?.firstVerseNumber,
-                                                visibleSnippet = curPage?.previewSnippet,
-                                            )
-                                        } else {
-                                            val visibleIdx = verseOffsets.entries
-                                                .filter { it.value <= scrollState.value + 60 }
-                                                .maxByOrNull { it.value }
-                                                ?.key
-                                                ?: verseOffsets.entries
-                                                    .minByOrNull { abs(it.value - scrollState.value) }
-                                                    ?.key
-                                                ?: 0
-                                            val visibleVerse = currentChapter.verses.getOrNull(visibleIdx)
-                                            viewModel.toggleBookmark(
-                                                scrollPermille = readCurrentPermille(),
-                                                visibleVerseNumber = visibleVerse?.number,
-                                                visibleSnippet = visibleVerse?.text,
-                                            )
-                                        }
-                                    }
+                                    onClick = toggleCurrentBookmark,
                                 ),
                                 isForeground = isForeground,
                                 centerTitleForMeasure = chapter?.title ?: "Reader",
@@ -1566,6 +1730,7 @@ class ReaderScreen(
                             onNextHymn = currentChapter?.nextId?.let { nextId ->
                                 { viewModel.loadContent(nextId, explicitScrollPermille = 0) }
                             },
+                            onSingleTap = onFullScreenSingleTap,
                             onDoubleTap = { viewModel.toggleFullScreen() },
                             onRetry = { viewModel.retrySheetMusic() },
                             onSwitchToLyrics = { viewModel.toggleSheetMusicMode() },
@@ -1578,10 +1743,11 @@ class ReaderScreen(
                             .weight(1f)
                             .fillMaxWidth()
                             .onSizeChanged { pagedViewportSize = it }
-                            .pointerInput(isOverlayOpen, isSelectingNoteWords) {
+                            .pointerInput(isOverlayOpen, isSelectingNoteWords, isFullScreen) {
                                 if (isOverlayOpen || isSelectingNoteWords) return@pointerInput
                                 detectTapGestures(
-                                    onDoubleTap = { viewModel.toggleFullScreen() }
+                                    onTap = { onFullScreenSingleTap() },
+                                    onDoubleTap = { viewModel.toggleFullScreen() },
                                 )
                             }
                     ) {
@@ -1633,6 +1799,7 @@ class ReaderScreen(
                                             selectedAnchors = selectedWordAnchors,
                                             isSelectingWords = isSelectingNoteWords,
                                             variant = textVariant,
+                                            onSingleTap = onFullScreenSingleTap,
                                             onDoubleTap = { viewModel.toggleFullScreen() },
                                             onTapChar = { localChar ->
                                                 if (viewModel.toggleNoteWordAt(
@@ -1697,6 +1864,7 @@ class ReaderScreen(
                                             selectedAnchors = selectedWordAnchors,
                                             isSelectingWords = isSelectingNoteWords,
                                             variant = textVariant,
+                                            onSingleTap = onFullScreenSingleTap,
                                             onDoubleTap = { viewModel.toggleFullScreen() },
                                             onTapChar = { charIndex ->
                                                 if (viewModel.toggleNoteWordAt(
@@ -1819,6 +1987,162 @@ class ReaderScreen(
                     }
                 }
 
+                // Full-Screen 1-Tap Quick Info & Controls HUD (layered over text with zero reflow)
+                if (isFullScreen && showFullScreenHud && !isOverlayOpen && !isSelectingNoteWords) {
+                    val progressFraction = when {
+                        activeSheetMusic -> {
+                            val maxV = sheetScrollState.maxValue
+                            if (maxV > 0) (sheetScrollState.value.toFloat() / maxV.toFloat()).coerceIn(0f, 1f) else 1f
+                        }
+                        pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() -> {
+                            ((currentPageIdx + 1).toFloat() / pages.size.toFloat()).coerceIn(0f, 1f)
+                        }
+                        else -> (readCurrentPermille() / 1000f).coerceIn(0f, 1f)
+                    }
+                    val progressPct = (progressFraction * 100f).toInt().coerceIn(0, 100)
+                    val progressText = when {
+                        !activeSheetMusic && pageMode == ReaderPageMode.PAGED && pages.isNotEmpty() ->
+                            "P. ${currentPageIdx + 1}/${pages.size} • $progressPct%"
+                        else -> "$progressPct% read"
+                    }
+                    val batteryText = hudBattery?.let { b ->
+                        if (b.isCharging) "${b.percent}%+" else "${b.percent}%"
+                    }
+                    val hudBg = LightThemeTokens.colors.background
+                    val hudFg = LightThemeTokens.colors.content
+
+                    // Floating Top Status Strip
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .background(hudBg, RoundedCornerShape(6.dp))
+                            .border(1.dp, hudFg.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                            .pointerInput(Unit) { detectTapGestures {} }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            LightText(
+                                text = chapter?.title ?: "Reader",
+                                variant = LightTextVariant.Detail,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            LightText(
+                                text = if (batteryText != null) "$progressText • $batteryText" else progressText,
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .border(1.dp, hudFg.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+                                .lightClickable {
+                                    showFullScreenHud = false
+                                    viewModel.toggleFullScreen()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            LightText(text = "Exit Full", variant = LightTextVariant.Detail)
+                        }
+                    }
+
+                    // Floating Bottom Quick Controls Strip
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                            .background(hudBg, RoundedCornerShape(6.dp))
+                            .border(1.dp, hudFg.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                            .pointerInput(Unit) { detectTapGestures {} }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        // Subtle progress bar
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .background(hudFg.copy(alpha = 0.2f), RoundedCornerShape(2.dp)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(progressFraction.coerceAtLeast(0.02f))
+                                    .height(3.dp)
+                                    .background(hudFg, RoundedCornerShape(2.dp)),
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            @Composable
+                            fun HudChip(
+                                label: String,
+                                active: Boolean = false,
+                                onClick: () -> Unit,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .background(if (active) hudFg else hudBg, RoundedCornerShape(4.dp))
+                                        .border(1.dp, hudFg.copy(alpha = if (active) 1f else 0.55f), RoundedCornerShape(4.dp))
+                                        .lightClickable(onClick = onClick)
+                                        .padding(vertical = 5.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    LightText(
+                                        text = label,
+                                        variant = LightTextVariant.Detail,
+                                        color = if (active) hudBg else hudFg,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            if (activeSheetMusic) {
+                                HudChip(label = "Lyrics") { viewModel.toggleSheetMusicMode() }
+                                HudChip(label = if (sheetMusicPaperMode) "Dark" else "Paper") {
+                                    viewModel.toggleSheetMusicPaperMode()
+                                }
+                            } else {
+                                HudChip(
+                                    label = pageMode.chipLabel,
+                                    active = pageMode == ReaderPageMode.PAGED,
+                                ) {
+                                    viewModel.togglePageMode(readCurrentPermille())
+                                }
+                                HudChip(label = fontSize.displayLabel) {
+                                    viewModel.cycleFontSize(readCurrentPermille())
+                                }
+                            }
+                            HudChip(
+                                label = if (wheelControlsEnabled) "Wheel" else "Whl Off",
+                                active = wheelControlsEnabled,
+                            ) {
+                                viewModel.toggleWheelControls()
+                            }
+                            HudChip(
+                                label = if (isBookmarked) "★" else "☆",
+                                active = isBookmarked,
+                            ) {
+                                toggleCurrentBookmark()
+                            }
+                            HudChip(label = "Set") {
+                                showFullScreenHud = false
+                                navigateTo(screenFactory = { act -> SettingsScreen(act) })
+                            }
+                        }
+                    }
+                }
+
                 // Press-and-Hold Word Dictionary + Add Note Overlay Card
                 if (isOverlayOpen) {
                     Box(
@@ -1863,6 +2187,7 @@ private fun LookupableVerseText(
     selectedAnchors: List<WordAnchor>,
     isSelectingWords: Boolean,
     variant: LightTextVariant,
+    onSingleTap: () -> Unit = {},
     onDoubleTap: () -> Unit,
     onTapChar: (Int) -> Unit,
     onLongPressChar: (Int) -> Unit,
@@ -1871,6 +2196,7 @@ private fun LookupableVerseText(
     val style = readerScaledTextStyle(variant)
     val color = LightThemeTokens.colors.content
     val layoutResultState = remember { mutableStateOf<TextLayoutResult?>(null) }
+    val currentOnSingleTap by rememberUpdatedState(onSingleTap)
     val currentOnDoubleTap by rememberUpdatedState(onDoubleTap)
     val currentOnTapChar by rememberUpdatedState(onTapChar)
     val currentOnLongPressChar by rememberUpdatedState(onLongPressChar)
@@ -1897,6 +2223,7 @@ private fun LookupableVerseText(
             )
         } else {
             detectTapGestures(
+                onTap = { currentOnSingleTap() },
                 onDoubleTap = { currentOnDoubleTap() },
                 onLongPress = { position ->
                     layoutResultState.value?.let { layout ->

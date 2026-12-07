@@ -12,6 +12,9 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
     fun getAllBookmarks(): Flow<List<BookmarkEntity>>
 
+    @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
+    suspend fun getAllBookmarksSync(): List<BookmarkEntity>
+
     @Query("SELECT * FROM bookmarks WHERE contentId = :contentId ORDER BY createdAt DESC")
     fun getBookmarksForContent(contentId: String): Flow<List<BookmarkEntity>>
 
@@ -169,6 +172,9 @@ interface HymnDao {
 interface NoteDao {
     @Query("SELECT * FROM notes ORDER BY updatedAt DESC")
     fun getAllNotes(): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes ORDER BY updatedAt DESC")
+    suspend fun getAllNotesSync(): List<NoteEntity>
 
     @Query("SELECT * FROM notes WHERE contentId = :contentId ORDER BY updatedAt DESC")
     fun getNotesForContent(contentId: String): Flow<List<NoteEntity>>

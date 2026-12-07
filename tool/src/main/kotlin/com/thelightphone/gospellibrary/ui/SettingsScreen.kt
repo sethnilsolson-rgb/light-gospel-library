@@ -64,6 +64,7 @@ class SettingsViewModel(
     val activeLanguageCode: StateFlow<String> = _activeLanguageCode.asStateFlow()
 
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
+    val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
     val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
     val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
     val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
@@ -201,6 +202,10 @@ class SettingsViewModel(
         repository.setPageMode(pageMode.value.toggle())
     }
 
+    fun toggleWheelControls() {
+        repository.toggleWheelControls()
+    }
+
     fun downloadBibleTranslation(translation: BibleTranslation) {
         if (_busyKey.value != null) return
         viewModelScope.launch {
@@ -297,6 +302,7 @@ class SettingsScreen(
         val downloadedLanguages by viewModel.downloadedLanguages.collectAsState()
         val activeLanguageCode by viewModel.activeLanguageCode.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
+        val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
         val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
         val downloadedBibleTranslations by viewModel.downloadedBibleTranslations.collectAsState()
@@ -437,6 +443,66 @@ class SettingsScreen(
                                 label = pageMode.chipLabel,
                                 highlighted = pageMode == ReaderPageMode.PAGED,
                                 onClick = { viewModel.togglePageMode() }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable { viewModel.toggleWheelControls() }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = "Wheel Controls",
+                                    variant = LightTextVariant.Subheading
+                                )
+                                LightText(
+                                    text = if (wheelControlsEnabled) {
+                                        "Pages: click wheel for next page. Scroll & Sheet Music: turn wheel to scroll."
+                                    } else {
+                                        "Off — wheel stays set to LightOS brightness & flashlight."
+                                    },
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = if (wheelControlsEnabled) "ON" else "OFF",
+                                highlighted = wheelControlsEnabled,
+                                onClick = { viewModel.toggleWheelControls() }
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 18.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.35f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            LightText(
+                                text = "USB Dashboard & Cloud Backup",
+                                variant = LightTextVariant.Detail,
+                            )
+                            LightText(
+                                text = "Notes & bookmarks auto-mirror for LightOS Cloud Backups and USB Dashboard (Export ZIP or drop JSON into Import).",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(top = 2.dp),
                             )
                         }
 

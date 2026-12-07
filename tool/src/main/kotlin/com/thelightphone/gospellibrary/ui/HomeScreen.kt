@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.ComeFollowMeData
 import com.thelightphone.gospellibrary.data.GospelRepository
+import com.thelightphone.gospellibrary.data.GospelStudyBackup
 import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.LastReadEntity
@@ -121,7 +122,13 @@ class HomeScreenViewModel(
             hasSyncedOnLaunch = true
             viewModelScope.launch {
                 repository.cleanupOctober2024()
+                GospelStudyBackup.processUsbImportFolder(repository)
+                GospelStudyBackup.syncSharedBackupMirror(repository)
                 repository.syncConferenceIfOnline()
+            }
+        } else {
+            viewModelScope.launch {
+                GospelStudyBackup.processUsbImportFolder(repository)
             }
         }
     }
