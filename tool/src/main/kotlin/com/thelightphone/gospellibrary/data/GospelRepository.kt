@@ -14,7 +14,7 @@ import com.thelightphone.gospellibrary.model.ConferencePeriod
 import com.thelightphone.gospellibrary.model.ConferenceSessionGroup
 import com.thelightphone.gospellibrary.model.ConferenceTalk
 import com.thelightphone.gospellibrary.model.ContentChapter
-import com.thelightphone.gospellibrary.model.ContentVerse
+import com.thelightphone.gospellibrary.model.ContentType
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HandbookChapterItem
 import com.thelightphone.gospellibrary.model.HomeShortcut
@@ -339,6 +339,8 @@ class GospelRepository(
             val clamped = scrollPermille.coerceIn(0, 1000)
             val pct = ((clamped + 5) / 10).coerceIn(0, 100)
             val title = when {
+                clamped > 15 && visibleVerseNumber != null && chapter.type == ContentType.GENERAL_CONFERENCE ->
+                    "${chapter.title} • ¶$visibleVerseNumber"
                 clamped > 15 && visibleVerseNumber != null -> "${chapter.title}:$visibleVerseNumber"
                 clamped > 15 -> "${chapter.title} • $pct% in"
                 else -> chapter.title
@@ -615,7 +617,11 @@ class GospelRepository(
         verseNumber: Int?,
     ): WordLookupResult? = withContext(Dispatchers.IO) {
         val language = GospelLanguage.fromCode(langCode)
-        val englishPreview = if (language != GospelLanguage.ENG && verseNumber != null && contentId.startsWith("scripture/")) {
+        val englishPreview = if (
+            language != GospelLanguage.ENG &&
+            verseNumber != null &&
+            (contentId.startsWith("scripture/") || contentId.startsWith("gc/"))
+        ) {
             runCatching {
                 getEnglishContent(contentId)?.verses?.firstOrNull { it.number == verseNumber }?.text
             }.getOrNull()
@@ -896,11 +902,7 @@ class GospelRepository(
             if (canonicalId.startsWith("gc/")) {
                 val translatedTalk = langDao.getTranslatedConferenceTalk("$langCode|$canonicalId")
                 if (translatedTalk != null) {
-                    val verses = translatedTalk.paragraphs
-                        .split("\n\n")
-                        .map { it.trim() }
-                        .filter { it.isNotBlank() }
-                        .map { ContentVerse(number = null, text = it) }
+                    val verses = ConferenceParagraphFormatter.toNumberedVerses(translatedTalk.paragraphs)
                     val subtitle = buildString {
                         if (translatedTalk.speaker.isNotBlank()) append(translatedTalk.speaker)
                         if (translatedTalk.periodName.isNotBlank()) {
@@ -921,7 +923,12 @@ class GospelRepository(
             val cacheKey = "$langCode|$canonicalId"
             val cached = langDao.getTranslatedChapter(cacheKey)
             if (cached != null) {
-                val verses = LanguageContentService.decodeVerses(cached.versesEncoded)
+                val decodedVerses = LanguageContentService.decodeVerses(cached.versesEncoded)
+                val verses = if (canonicalId.startsWith("gc/")) {
+                    ConferenceParagraphFormatter.applyParagraphNumbersIfMissing(decodedVerses)
+                } else {
+                    decodedVerses
+                }
                 if (verses.isNotEmpty()) {
                     return@withContext baseEnglish.copy(
                         title = cached.title,

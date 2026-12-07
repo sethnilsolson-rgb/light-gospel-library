@@ -1834,6 +1834,7 @@ class ReaderScreen(
                             lookupEnabled = lookupEnabled,
                             isLookingUp = isLookingUp,
                             result = lookupResult,
+                            isConferenceTalk = chapter?.type == ContentType.GENERAL_CONFERENCE,
                             onAddNote = { viewModel.startNoteWordSelection() },
                             onEditNote = { note -> viewModel.openExistingNoteEditor(note) },
                             onDismiss = { viewModel.dismissLookup() },
@@ -1943,6 +1944,7 @@ private fun DictionaryLookupCard(
     lookupEnabled: Boolean,
     isLookingUp: Boolean,
     result: WordLookupResult?,
+    isConferenceTalk: Boolean,
     onAddNote: () -> Unit,
     onEditNote: (NoteEntity) -> Unit,
     onDismiss: () -> Unit,
@@ -2064,7 +2066,11 @@ private fun DictionaryLookupCard(
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         LightText(
-                            text = if (showEnglishVerse) "Hide English Verse" else "Compare English Verse",
+                            text = if (isConferenceTalk) {
+                                if (showEnglishVerse) "Hide English Paragraph" else "Compare English Paragraph"
+                            } else {
+                                if (showEnglishVerse) "Hide English Verse" else "Compare English Verse"
+                            },
                             variant = LightTextVariant.Detail
                         )
                     }

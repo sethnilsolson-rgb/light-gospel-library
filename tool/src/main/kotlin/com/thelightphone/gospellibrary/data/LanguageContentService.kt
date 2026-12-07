@@ -108,11 +108,7 @@ object LanguageContentService {
                 talkOrder = 0,
             ) ?: error("Could not parse talk $talkId in $langCode")
 
-            val verses = parsed.paragraphs
-                .split("\n\n")
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .map { ContentVerse(number = null, text = it) }
+            val verses = ConferenceParagraphFormatter.toNumberedVerses(parsed.paragraphs)
 
             val lang = GospelLanguage.fromCode(langCode)
             val subtitle = buildString {

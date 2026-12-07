@@ -2,6 +2,7 @@ package com.thelightphone.gospellibrary
 
 import com.thelightphone.gospellibrary.data.ComeFollowMeData
 import com.thelightphone.gospellibrary.data.ComeFollowMeSyncService
+import com.thelightphone.gospellibrary.data.ConferenceParagraphFormatter
 import com.thelightphone.gospellibrary.data.ConferenceSyncService
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelSearchEngine
@@ -1315,5 +1316,111 @@ class GospelLibraryTest {
         val music3x = strips3x.filter { !it.isFullWidthBlock }
         assertTrue(music3x.size >= 6)
         assertTrue(music3x.all { it.virtualWidthPx < music2x.first().virtualWidthPx })
+    }
+
+    @Test
+    fun conferenceTalksHaveSequentialParagraphNumbersSkippingSubheadings() {
+        val loaded = GeneralConferenceData.ensureBundledLoaded { path ->
+            File("src/main/assets/$path").takeIf { it.exists() }?.inputStream()
+        }
+        assertTrue(loaded.isNotEmpty())
+
+        // Every bundled talk must have sequential 1..N paragraph numbers with zero gaps or duplicates
+        loaded.forEach { entity ->
+            val chapter = GeneralConferenceData.getTalkContent(entity.talkId)
+            assertNotNull(chapter, "Talk should load: ${entity.talkId}")
+            val numbers = chapter.verses.mapNotNull { it.number }
+            assertTrue(numbers.size >= 7, "Talk ${entity.talkId} should have numbered paragraphs")
+            assertEquals((1..numbers.size).toList(), numbers, "Talk ${entity.talkId} numbers must be sequential 1..N")
+        }
+
+        // Standard talk with no subheadings starts at 1 ("Welcome to conference!")
+        val gong = GeneralConferenceData.getTalkContent("gc/2026-10/12gong")!!
+        assertEquals(1, gong.verses[0].number)
+        assertEquals("Welcome to conference!", gong.verses[0].text)
+        assertEquals(2, gong.verses[1].number)
+
+        // Talk opening with an exclamation paragraph stays numbered 1, while subheadings are unnumbered
+        val hathaway = GeneralConferenceData.getTalkContent("gc/2026-10/16hathaway")!!
+        assertEquals(1, hathaway.verses[0].number)
+        assertEquals("Jesus Christ is the Great Deliverer!", hathaway.verses[0].text)
+        val headingIdx = hathaway.verses.indexOfFirst { it.text == "Opposition, Heartrending Questions, and Emotions" }
+        assertTrue(headingIdx > 0)
+        assertEquals(null, hathaway.verses[headingIdx].number)
+        assertEquals(
+            hathaway.verses[headingIdx - 1].number!! + 1,
+            hathaway.verses[headingIdx + 1].number,
+        )
+
+        // Title-case question heading ("It’s What We Do, Isn’t It?") is unnumbered; body sentence-case questions stay numbered
+        val farnes = GeneralConferenceData.getTalkContent("gc/2026-10/22farnes")!!
+        assertEquals(null, farnes.verses[0].number)
+        assertEquals("It’s What We Do, Isn’t It?", farnes.verses[0].text)
+        assertEquals(1, farnes.verses[1].number)
+
+        val reid = GeneralConferenceData.getTalkContent("gc/2026-10/58reid")!!
+        val bodyQuestion = reid.verses.first { it.text == "Do I know enough?" }
+        assertNotNull(bodyQuestion.number, "Sentence-case body question must be numbered")
+
+        val lebethoa = GeneralConferenceData.getTalkContent("gc/2026-10/55lebethoa")!!
+        val headingQuestion = lebethoa.verses.first {
+            it.text == "How Can We Receive More of the Savior’s Light in Our Lives?"
+        }
+        assertEquals(null, headingQuestion.number, "Title-case question subheading must stay unnumbered")
+
+        // Structured talk with Introduction / Principle 1..5 / Closing skips all headings
+        val gilbert = GeneralConferenceData.getTalkContent("gc/2026-10/59gilbert")!!
+        assertEquals(null, gilbert.verses.first { it.text == "Introduction" }.number)
+        assertEquals(null, gilbert.verses.first { it.text.startsWith("Principle 1:") }.number)
+        assertEquals(null, gilbert.verses.first { it.text == "Closing" }.number)
+        assertEquals(1, gilbert.verses[1].number)
+    }
+
+    @Test
+    fun futureSyncedAndLegacyCachedConferenceTalksReceiveParagraphNumbers() {
+        val futureHtml = """
+            <h1>Walking in His Light</h1>
+            <p class="author-name">By Elder Sample Speaker</p>
+            <p class="author-role">Of the Quorum of the Twelve Apostles</p>
+            <div class="body-block">
+              <p id="p1">Brothers and sisters, welcome to general conference.</p>
+              <h2 id="title2">Finding Peace in Christ</h2>
+              <p id="p2">How can we feel greater peace each day?</p>
+              <p id="p3">We find peace as we keep our covenants.</p>
+            </div>
+        """.trimIndent()
+
+        val parsed = ConferenceSyncService.parseChurchOrgTalkHtml(
+            talkUri = "/general-conference/2027/04/11sample",
+            htmlBody = futureHtml,
+            fallbackTitle = "Walking in His Light",
+            periodId = "2027-04",
+            periodName = "April 2027",
+            year = 2027,
+            monthName = "April",
+            sessionName = "Saturday Morning Session",
+            sessionOrder = 0,
+            talkOrder = 0,
+        )
+        assertNotNull(parsed)
+
+        val chapter = GeneralConferenceData.getTalkContent(parsed.talkId, dbTalks = listOf(parsed))
+        assertNotNull(chapter)
+        assertEquals(4, chapter.verses.size)
+        assertEquals(listOf(1, null, 2, 3), chapter.verses.map { it.number })
+
+        // Legacy cached translated talk (all numbers == null) upgrades cleanly while preserving exact text & indices
+        val legacyCached = listOf(
+            ContentVerse(number = null, text = "Introducción"),
+            ContentVerse(number = null, text = "Hermanos y hermanas, bienvenidos a la conferencia."),
+            ContentVerse(number = null, text = "救い主の愛"),
+            ContentVerse(number = null, text = "主イエス・キリストはわたしたちを愛しておられます。"),
+        )
+        val upgraded = ConferenceParagraphFormatter.applyParagraphNumbersIfMissing(legacyCached)
+        assertEquals(legacyCached.map { it.text }, upgraded.map { it.text })
+        assertEquals(listOf(null, 1, null, 2), upgraded.map { it.number })
+
+        // Already-numbered list is returned unchanged
+        assertEquals(upgraded, ConferenceParagraphFormatter.applyParagraphNumbersIfMissing(upgraded))
     }
 }

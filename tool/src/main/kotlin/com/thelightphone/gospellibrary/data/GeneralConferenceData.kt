@@ -116,11 +116,7 @@ object GeneralConferenceData {
         val prevTalk = if (idx > 0) periodTalks[idx - 1] else null
         val nextTalk = if (idx in 0 until periodTalks.lastIndex) periodTalks[idx + 1] else null
 
-        val paragraphs = target.paragraphs
-            .split("\n\n")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .map { paragraph -> ContentVerse(number = null, text = paragraph) }
+        val paragraphs = ConferenceParagraphFormatter.toNumberedVerses(target.paragraphs)
 
         val subtitle = buildString {
             if (target.speaker.isNotBlank()) append(target.speaker)
@@ -141,5 +137,93 @@ object GeneralConferenceData {
             prevLabel = prevTalk?.title,
             nextLabel = nextTalk?.title,
         )
+    }
+}
+
+/**
+ * Converts stored conference talk paragraph blocks into numbered [ContentVerse] entries
+ * matching official Gospel Library numbering: body paragraphs are numbered sequentially
+ * (`1, 2, 3, ...`), while section subheadings and standalone artwork captions remain
+ * unnumbered (`number = null`).
+ *
+ * Keeps list length and exact `verse.text` strings untouched so saved word-level notes
+ * and highlights remain anchored at their exact `(paragraphIndex, charStart, charEnd)`.
+ */
+object ConferenceParagraphFormatter {
+
+    private const val MAX_HEADING_LENGTH = 95
+
+    private val OPEN_QUOTES = setOf('“', '"', '‘', '\'', '«', '「', '『', '„', '‹')
+
+    private val TERMINAL_BODY_PUNCTUATION = setOf(
+        '.', ',', ';', ':', '—', '–', '…', '!',
+        '"', '”', '\'', '’', '»',
+        '。', '，', '、', '；', '：', '！', '？', '」', '』',
+    )
+
+    private val MINOR_TITLE_WORDS = setOf(
+        "a", "an", "the", "and", "or", "but", "nor", "for", "yet", "so",
+        "in", "on", "at", "to", "of", "by", "as", "with", "from", "into",
+        "onto", "per", "via", "is", "are", "was", "be", "not",
+    )
+
+    fun toNumberedVerses(rawParagraphs: String): List<ContentVerse> {
+        val blocks = rawParagraphs
+            .split("\n\n")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        return numberBlocks(blocks)
+    }
+
+    /**
+     * Upgrades legacy cached conference talk [ContentVerse] lists (where all items had
+     * `number = null`) to sequential paragraph numbering without modifying any text.
+     */
+    fun applyParagraphNumbersIfMissing(verses: List<ContentVerse>): List<ContentVerse> {
+        if (verses.isEmpty() || verses.any { it.number != null }) return verses
+        return numberBlocks(verses.map { it.text })
+    }
+
+    private fun numberBlocks(blocks: List<String>): List<ContentVerse> {
+        var nextNumber = 1
+        return blocks.map { paragraph ->
+            if (isSectionHeading(paragraph)) {
+                ContentVerse(number = null, text = paragraph)
+            } else {
+                ContentVerse(number = nextNumber++, text = paragraph)
+            }
+        }
+    }
+
+    internal fun isSectionHeading(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_HEADING_LENGTH || '\n' in trimmed) {
+            return false
+        }
+        val first = trimmed.first()
+        if (first in OPEN_QUOTES || first.isLowerCase()) {
+            return false
+        }
+        if (trimmed.contains(". ") || trimmed.contains("? ") || trimmed.contains("! ") || trimmed.contains("。")) {
+            return false
+        }
+        val last = trimmed.last()
+        if (last == '?') {
+            return isTitleCaseQuestion(trimmed)
+        }
+        return last !in TERMINAL_BODY_PUNCTUATION
+    }
+
+    private fun isTitleCaseQuestion(trimmed: String): Boolean {
+        val words = trimmed
+            .split(Regex("\\s+"))
+            .map { token -> token.trim { !it.isLetter() } }
+            .filter { it.isNotEmpty() }
+        if (words.size < 2) return false
+        val significant = words.filterIndexed { index, word ->
+            index == 0 || word.lowercase() !in MINOR_TITLE_WORDS
+        }
+        if (significant.size < 2) return false
+        return significant.all { it.first().isUpperCase() }
     }
 }
