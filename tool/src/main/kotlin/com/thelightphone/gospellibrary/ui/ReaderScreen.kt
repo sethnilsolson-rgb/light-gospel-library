@@ -120,6 +120,7 @@ internal const val WHEEL_DOUBLE_CLICK_WINDOW_MS = 320L
 internal enum class WheelReaderAction {
     NONE,
     NEXT_PAGE,
+    BUTTON_UP,
     SCROLL_UP,
     SCROLL_DOWN,
 }
@@ -1228,7 +1229,12 @@ class ReaderScreen(
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) return true
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) {
+            if (!wheelOverlayBlocked) {
+                wheelActions.tryEmit(WheelReaderAction.BUTTON_UP)
+            }
+            return true
+        }
         if (wheelModeActive &&
             (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP ||
                 keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN)
@@ -1779,11 +1785,16 @@ class ReaderScreen(
         val multiClickClassifier = remember { WheelMultiClickClassifier() }
         val smoothWheelScroller = remember { SmoothWheelScrollEngine() }
         var pendingWheelClickJob by remember { mutableStateOf<Job?>(null) }
+        var wheelHoldJob by remember { mutableStateOf<Job?>(null) }
+        var wheelHoldConsumed by remember { mutableStateOf(false) }
         var smoothScrollJob by remember { mutableStateOf<Job?>(null) }
 
         LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled, chapter?.id) {
             pendingWheelClickJob?.cancel()
             pendingWheelClickJob = null
+            wheelHoldJob?.cancel()
+            wheelHoldJob = null
+            wheelHoldConsumed = false
             multiClickClassifier.reset()
             smoothScrollJob?.cancel()
             smoothScrollJob = null
@@ -1795,46 +1806,63 @@ class ReaderScreen(
             wheelActions.collect { action ->
                 when (action) {
                     WheelReaderAction.NEXT_PAGE -> {
-                        val nowMs = android.os.SystemClock.uptimeMillis()
-                        when (val decision = multiClickClassifier.onPress(nowMs)) {
-                            is WheelPressDecision.ScheduleSingle -> {
-                                pendingWheelClickJob?.cancel()
-                                pendingWheelClickJob = wheelScope.launch {
-                                    delay(WHEEL_CLICK_WINDOW_MS)
-                                    if (multiClickClassifier.commitPending(decision.pressedAtMs, 1)) {
-                                        if (latestShowWheelMode) {
-                                            val items = latestWheelMenuItems
-                                            if (items.isNotEmpty()) {
-                                                latestActivateWheelItem(items[wheelMenuIndex.coerceIn(0, items.lastIndex)])
+                        wheelHoldJob?.cancel()
+                        wheelHoldConsumed = false
+                        wheelHoldJob = wheelScope.launch {
+                            delay(550L)
+                            wheelHoldConsumed = true
+                            pendingWheelClickJob?.cancel()
+                            pendingWheelClickJob = null
+                            multiClickClassifier.reset()
+                            smoothScrollJob?.cancel()
+                            smoothScrollJob = null
+                            smoothWheelScroller.reset()
+                            wheelMenuIndex = 0
+                            showWheelMode = !latestShowWheelMode
+                        }
+                    }
+                    WheelReaderAction.BUTTON_UP -> {
+                        wheelHoldJob?.cancel()
+                        wheelHoldJob = null
+                        if (wheelHoldConsumed) {
+                            wheelHoldConsumed = false
+                        } else {
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            when (val decision = multiClickClassifier.onPress(nowMs)) {
+                                is WheelPressDecision.ScheduleSingle -> {
+                                    pendingWheelClickJob?.cancel()
+                                    pendingWheelClickJob = wheelScope.launch {
+                                        delay(WHEEL_CLICK_WINDOW_MS)
+                                        if (multiClickClassifier.commitPending(decision.pressedAtMs, 1)) {
+                                            if (latestShowWheelMode) {
+                                                val items = latestWheelMenuItems
+                                                if (items.isNotEmpty()) {
+                                                    latestActivateWheelItem(items[wheelMenuIndex.coerceIn(0, items.lastIndex)])
+                                                }
+                                            } else if (latestWheelControlsEnabled) {
+                                                smoothScrollJob?.cancel()
+                                                smoothScrollJob = null
+                                                smoothWheelScroller.reset()
+                                                wheelPageCallbacks.goNext()
                                             }
-                                        } else if (latestWheelControlsEnabled) {
-                                            smoothScrollJob?.cancel()
-                                            smoothScrollJob = null
-                                            smoothWheelScroller.reset()
-                                            wheelPageCallbacks.goNext()
                                         }
                                     }
                                 }
-                            }
-                            is WheelPressDecision.ScheduleDouble -> {
-                                pendingWheelClickJob?.cancel()
-                                pendingWheelClickJob = wheelScope.launch {
-                                    delay(WHEEL_TRIPLE_CLICK_WINDOW_MS)
-                                    if (multiClickClassifier.commitPending(decision.pressedAtMs, 2)) {
-                                        wheelMenuIndex = 0
-                                        showWheelMode = !latestShowWheelMode
+                                is WheelPressDecision.ScheduleDouble,
+                                WheelPressDecision.TriggerDoubleNow,
+                                WheelPressDecision.TriggerTripleNow -> {
+                                    pendingWheelClickJob?.cancel()
+                                    pendingWheelClickJob = null
+                                    multiClickClassifier.reset()
+                                    smoothScrollJob?.cancel()
+                                    smoothScrollJob = null
+                                    smoothWheelScroller.reset()
+                                    if (latestShowWheelMode) {
+                                        showWheelMode = false
+                                    } else if (latestWheelControlsEnabled) {
+                                        wheelPageCallbacks.goPrev()
                                     }
                                 }
-                            }
-                            WheelPressDecision.TriggerDoubleNow,
-                            WheelPressDecision.TriggerTripleNow -> {
-                                pendingWheelClickJob?.cancel()
-                                pendingWheelClickJob = null
-                                smoothScrollJob?.cancel()
-                                smoothScrollJob = null
-                                smoothWheelScroller.reset()
-                                wheelMenuIndex = 0
-                                showWheelMode = !latestShowWheelMode
                             }
                         }
                     }
@@ -2789,11 +2817,11 @@ class ReaderScreen(
                     }
                 }
 
-                // Clean Wheel Mode Quick Menu (2x click wheel to toggle)
+                // Clean Wheel Mode Quick Menu (hold wheel to toggle)
                 if (showWheelMode) {
                     WheelModeScaffold(
                         title = chapter?.title ?: "Reader",
-                        stepHint = "WHEEL MODE · READER · 2× EXIT",
+                        stepHint = "WHEEL MODE · READER · HOLD/2× EXIT",
                         items = wheelMenuItems,
                         selectedIndex = wheelMenuIndex,
                         onSelectIndex = { wheelMenuIndex = it },
