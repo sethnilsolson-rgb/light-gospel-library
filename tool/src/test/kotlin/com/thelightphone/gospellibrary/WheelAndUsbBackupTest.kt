@@ -11,6 +11,7 @@ import com.thelightphone.gospellibrary.ui.WheelClickDecision
 import com.thelightphone.gospellibrary.ui.WheelPageCallbacks
 import com.thelightphone.gospellibrary.ui.WheelPageClickTracker
 import com.thelightphone.gospellibrary.ui.WheelReaderAction
+import com.thelightphone.gospellibrary.ui.findMatchingGospelBookmark
 import com.thelightphone.gospellibrary.ui.resolveWheelReaderAction
 import com.thelightphone.toolmanager.ClientLeafNode
 import com.thelightphone.toolmanager.FileBrowserSpec
@@ -19,6 +20,8 @@ import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WheelAndUsbBackupTest {
@@ -163,27 +166,108 @@ class WheelAndUsbBackupTest {
         assertTrue(needsGlide)
         assertEquals(100f, engine.targetPx, 0.01f)
 
-        // First 60fps frame moves a smooth fraction (~23px), never teleporting the full 100px
+        // Critically-damped spring accelerates gently from rest (no harsh 1st-order bump)
         val firstStep = engine.stepFrame(dtSec = 1f / 60f, maxScrollPx = 3_000f)
-        assertTrue(firstStep in 15f..35f, "Expected smooth first-frame step, got $firstStep")
+        assertTrue(firstStep in 3f..15f, "Expected gentle C1 first-frame step, got $firstStep")
 
-        // Converges cleanly to target without overshoot
+        // Converges monotonically to target with zero overshoot
         var total = firstStep
-        repeat(40) {
+        repeat(60) {
             if (!engine.isSettled) {
-                total += engine.stepFrame(dtSec = 1f / 60f, maxScrollPx = 3_000f)
+                val delta = engine.stepFrame(dtSec = 1f / 60f, maxScrollPx = 3_000f)
+                assertTrue(delta >= 0f, "Spring must not overshoot target, got delta=$delta")
+                total += delta
             }
         }
         assertTrue(engine.isSettled)
-        assertEquals(100f, total, 1.0f)
+        assertEquals(100f, total, 0.8f)
 
-        // Rapid continuous pulses accumulate smoothly and reverse immediately on opposite turn
+        // Rapid continuous pulses accelerate smoothly and reverse immediately on opposite turn
         engine.onPulse(1, 2_000L, 100f, 3_000f, 100f, isGliding = false)
         engine.onPulse(1, 2_030L, 100f, 3_000f, 100f, isGliding = true)
-        assertTrue(engine.targetPx > 250f)
+        assertTrue(engine.targetPx > 350f)
 
         engine.onPulse(-1, 2_060L, 100f, 3_000f, 100f, isGliding = true)
         assertEquals(0f, engine.targetPx, 0.01f)
+    }
+
+    @Test
+    fun bookmarkMatchingStaysSyncedAcrossNormalAndFullScreen() {
+        // Saved in normal scroll mode (maxScroll = 1350px, scrollY = 600px -> 444 permille)
+        val normalBm = BookmarkEntity(
+            id = 1L,
+            contentId = "bom/1-ne/1",
+            title = "1 Nephi 1",
+            snippet = "I, Nephi...",
+            verseNumber = 1,
+            scrollPermille = 444,
+        )
+        // Entering full-screen shrinks maxScroll by chromeDelta (400px) to 950px while scrollY stays 600px (632 permille)
+        val matchedInFull = findMatchingGospelBookmark(
+            bookmarks = listOf(normalBm),
+            isPagedMode = false,
+            pagePermilleStart = 0,
+            pagePermilleEnd = 1000,
+            isLastPage = false,
+            pageVerseNumbers = emptySet(),
+            scrollPx = 600,
+            maxScrollPx = 950,
+            isFullScreen = true,
+            chromeDeltaPx = 400,
+            topVisibleVerseNumbers = emptySet(),
+        )
+        assertNotNull(matchedInFull, "Bookmark saved in normal mode must stay active in full-screen")
+        assertEquals(1L, matchedInFull.id)
+
+        // Scrolling far away turns bookmark off cleanly
+        val farAway = findMatchingGospelBookmark(
+            bookmarks = listOf(normalBm),
+            isPagedMode = false,
+            pagePermilleStart = 0,
+            pagePermilleEnd = 1000,
+            isLastPage = false,
+            pageVerseNumbers = emptySet(),
+            scrollPx = 50,
+            maxScrollPx = 950,
+            isFullScreen = true,
+            chromeDeltaPx = 400,
+            topVisibleVerseNumbers = emptySet(),
+        )
+        assertNull(farAway)
+
+        // Short chapter fitting on 1 full screen (maxScroll = 0) still matches its bookmark
+        val singleScreenMatch = findMatchingGospelBookmark(
+            bookmarks = listOf(normalBm),
+            isPagedMode = false,
+            pagePermilleStart = 0,
+            pagePermilleEnd = 1000,
+            isLastPage = true,
+            pageVerseNumbers = emptySet(),
+            scrollPx = 0,
+            maxScrollPx = 0,
+            isFullScreen = true,
+            chromeDeltaPx = 400,
+            topVisibleVerseNumbers = emptySet(),
+        )
+        assertNotNull(singleScreenMatch)
+
+        // Paged mode: bookmark at 380 matches repaginated full-screen page spanning 260..510
+        val pagedBm = normalBm.copy(id = 2L, scrollPermille = 380, verseNumber = null)
+        val matchedOnPage = findMatchingGospelBookmark(
+            bookmarks = listOf(pagedBm),
+            isPagedMode = true,
+            pagePermilleStart = 260,
+            pagePermilleEnd = 510,
+            isLastPage = false,
+            pageVerseNumbers = emptySet(),
+            scrollPx = 0,
+            maxScrollPx = 0,
+            isFullScreen = true,
+            chromeDeltaPx = 400,
+            topVisibleVerseNumbers = emptySet(),
+        )
+        assertNotNull(matchedOnPage)
+        assertEquals(2L, matchedOnPage.id)
     }
 
     @Test

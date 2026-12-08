@@ -109,6 +109,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 
 // Light Phone III hardware wheel key codes (matching LightDeviceKeys in LightOS)
 internal const val LIGHT_KEYCODE_ROTARY_TURN_UP = 317
@@ -174,23 +175,33 @@ internal class WheelPageCallbacks {
 }
 
 /**
- * Critically-damped, frame-synced smooth scroll engine for the Light Phone III brightness wheel.
- * Accumulates rotary ticks into a bounded target offset and eases smoothly every frame with zero
- * animation-restart stutter and instant direction reversal.
+ * Critically-damped 2nd-order spring scroll engine for the Light Phone III brightness wheel.
+ *
+ * Unlike a 1st-order exponential filter (which spikes velocity instantaneously on every rotary
+ * tick and feels "bumpy"), a closed-form critically-damped spring (zeta = 1.0) guarantees C1
+ * continuous velocity with zero overshoot:
+ * - Slow, deliberate clicks advance a fine sub-line step (~14dp) for pinpoint alignment right
+ *   above any line of text.
+ * - Continuous spinning smoothly accelerates via a quadratic cadence ramp with zero bumping.
+ * - Reversing direction cancels residual momentum immediately.
  */
 internal class SmoothWheelScrollEngine(
-    private val smoothingRate: Float = 16f,
-    private val settleEpsilonPx: Float = 0.75f,
+    private val springFrequency: Float = 24f,
+    private val settleEpsilonPx: Float = 0.4f,
+    private val settleVelocityPxPerSec: Float = 8f,
 ) {
     var currentPx: Float = 0f
         private set
     var targetPx: Float = 0f
         private set
+    var velocityPxPerSec: Float = 0f
+        private set
     private var lastPulseAtMs: Long = 0L
     private var lastDirection: Int = 0
 
     val isSettled: Boolean
-        get() = abs(targetPx - currentPx) < settleEpsilonPx
+        get() = abs(targetPx - currentPx) < settleEpsilonPx &&
+            abs(velocityPxPerSec) < settleVelocityPxPerSec
 
     fun onPulse(
         direction: Int,
@@ -199,23 +210,25 @@ internal class SmoothWheelScrollEngine(
         maxScrollPx: Float,
         baseStepPx: Float,
         isGliding: Boolean,
-        maxLookaheadPx: Float = baseStepPx * 18f,
+        maxLookaheadPx: Float = baseStepPx * 28f,
     ): Boolean {
         if (direction == 0 || maxScrollPx <= 0f || baseStepPx <= 0f) return false
         val clampedActual = actualScrollPx.coerceIn(0f, maxScrollPx)
         if (!isGliding) {
             currentPx = clampedActual
             targetPx = clampedActual
+            velocityPxPerSec = 0f
         } else {
             targetPx = targetPx.coerceIn(0f, maxScrollPx)
             currentPx = currentPx.coerceIn(0f, maxScrollPx)
         }
 
         val pendingDelta = targetPx - currentPx
-        val reversed = (direction > 0 && pendingDelta < -settleEpsilonPx) ||
-            (direction < 0 && pendingDelta > settleEpsilonPx)
+        val reversed = (direction > 0 && (pendingDelta < -settleEpsilonPx || velocityPxPerSec < -settleVelocityPxPerSec)) ||
+            (direction < 0 && (pendingDelta > settleEpsilonPx || velocityPxPerSec > settleVelocityPxPerSec))
         if (reversed) {
             targetPx = currentPx
+            velocityPxPerSec = 0f
         }
 
         val dtMs = if (lastPulseAtMs > 0L && lastDirection == direction && !reversed) {
@@ -223,10 +236,11 @@ internal class SmoothWheelScrollEngine(
         } else {
             Long.MAX_VALUE
         }
-        val speedMultiplier = when {
-            dtMs < 45L -> 1.6f
-            dtMs < 100L -> 1.3f
-            else -> 1.0f
+        val speedMultiplier = if (dtMs >= 160L) {
+            1.0f
+        } else {
+            val t = ((160f - dtMs.toFloat()) / 140f).coerceIn(0f, 1f)
+            1.0f + (t * t) * 2.2f
         }
         val step = baseStepPx * speedMultiplier
         val rawTarget = targetPx + if (direction > 0) step else -step
@@ -244,30 +258,124 @@ internal class SmoothWheelScrollEngine(
         targetPx = targetPx.coerceIn(0f, clampedMax)
         currentPx = currentPx.coerceIn(0f, clampedMax)
         val remaining = targetPx - currentPx
-        if (abs(remaining) < settleEpsilonPx) {
+        if (abs(remaining) < settleEpsilonPx && abs(velocityPxPerSec) < settleVelocityPxPerSec) {
             currentPx = targetPx
+            velocityPxPerSec = 0f
             return remaining
         }
         val safeDt = dtSec.coerceIn(0.001f, 0.05f)
-        val alpha = (1f - exp(-smoothingRate * safeDt)).coerceIn(0.05f, 1f)
-        val next = (currentPx + remaining * alpha).coerceIn(0f, clampedMax)
+        val displacement = currentPx - targetPx
+        val decay = exp(-springFrequency * safeDt)
+        val coeff = velocityPxPerSec + springFrequency * displacement
+        val nextDisplacement = (displacement + coeff * safeDt) * decay
+        val nextVelocity = (velocityPxPerSec - coeff * springFrequency * safeDt) * decay
+        val next = (targetPx + nextDisplacement).coerceIn(0f, clampedMax)
         val delta = next - currentPx
         currentPx = next
+        velocityPxPerSec = if (next <= 0f || next >= clampedMax) 0f else nextVelocity
         return delta
     }
 
     fun syncTo(actualScrollPx: Float) {
         currentPx = actualScrollPx
         targetPx = actualScrollPx
+        velocityPxPerSec = 0f
         lastDirection = 0
     }
 
     fun reset() {
         currentPx = 0f
         targetPx = 0f
+        velocityPxPerSec = 0f
         lastPulseAtMs = 0L
         lastDirection = 0
     }
+}
+
+/**
+ * Matches a saved bookmark against the live reader viewport in a way that stays 100% synced
+ * across Normal <-> Full-Screen toggles (where chrome height changes `scrollState.maxValue`
+ * and repaginates Paged mode) as well as short chapters that fit on one screen.
+ */
+internal fun findMatchingGospelBookmark(
+    bookmarks: List<BookmarkEntity>,
+    isPagedMode: Boolean,
+    pagePermilleStart: Int,
+    pagePermilleEnd: Int,
+    isLastPage: Boolean,
+    pageVerseNumbers: Set<Int>,
+    scrollPx: Int,
+    maxScrollPx: Int,
+    isFullScreen: Boolean,
+    chromeDeltaPx: Int,
+    topVisibleVerseNumbers: Set<Int>,
+    proximityPermille: Int = BOOKMARK_PROXIMITY_PERMILLE,
+): BookmarkEntity? {
+    if (bookmarks.isEmpty()) return null
+    if (isPagedMode) {
+        val byRange = bookmarks.firstOrNull { bm ->
+            if (isLastPage) {
+                bm.scrollPermille in pagePermilleStart..1000
+            } else {
+                bm.scrollPermille in pagePermilleStart until pagePermilleEnd.coerceAtLeast(pagePermilleStart + 1)
+            }
+        }
+        if (byRange != null) return byRange
+        if (pageVerseNumbers.isNotEmpty()) {
+            val byVerse = bookmarks.firstOrNull { bm -> bm.verseNumber != null && bm.verseNumber in pageVerseNumbers }
+            if (byVerse != null) return byVerse
+        }
+        return bookmarks
+            .filter { abs(it.scrollPermille - pagePermilleStart) <= proximityPermille }
+            .minByOrNull { abs(it.scrollPermille - pagePermilleStart) }
+    }
+
+    // Scroll mode
+    if (maxScrollPx <= 0) {
+        // Entire chapter fits on one screen — any bookmark in this chapter is right in view
+        return bookmarks.firstOrNull()
+    }
+    val currentPermille = ((scrollPx.toLong() * 1000L) / maxScrollPx.toLong()).toInt().coerceIn(0, 1000)
+    val direct = bookmarks
+        .filter { abs(it.scrollPermille - currentPermille) <= proximityPermille }
+        .minByOrNull { abs(it.scrollPermille - currentPermille) }
+    if (direct != null) return direct
+
+    val safeDelta = chromeDeltaPx.coerceAtLeast(0)
+    if (safeDelta > 0) {
+        if (isFullScreen) {
+            val normalMax = maxScrollPx + safeDelta
+            val normalEquiv = ((scrollPx.toLong() * 1000L) / normalMax.toLong()).toInt().coerceIn(0, 1000)
+            val byNormal = bookmarks
+                .filter { abs(it.scrollPermille - normalEquiv) <= proximityPermille }
+                .minByOrNull { abs(it.scrollPermille - normalEquiv) }
+            if (byNormal != null) return byNormal
+            if (scrollPx >= maxScrollPx - 4) {
+                val byBottomClamp = bookmarks
+                    .filter { it.scrollPermille >= (normalEquiv - proximityPermille).coerceAtLeast(0) }
+                    .minByOrNull { abs(it.scrollPermille - currentPermille) }
+                if (byBottomClamp != null) return byBottomClamp
+            }
+        } else {
+            val fullMax = maxScrollPx - safeDelta
+            if (fullMax <= 0) {
+                val bySingleScreen = bookmarks.firstOrNull { it.scrollPermille <= proximityPermille }
+                if (bySingleScreen != null) return bySingleScreen
+            } else {
+                val fullEquiv = ((scrollPx.toLong() * 1000L) / fullMax.toLong()).toInt().coerceIn(0, 1000)
+                val byFull = bookmarks
+                    .filter { abs(it.scrollPermille - fullEquiv) <= proximityPermille }
+                    .minByOrNull { abs(it.scrollPermille - fullEquiv) }
+                if (byFull != null) return byFull
+            }
+        }
+    }
+
+    if (topVisibleVerseNumbers.isNotEmpty()) {
+        val byVerse = bookmarks.firstOrNull { bm -> bm.verseNumber != null && bm.verseNumber in topVisibleVerseNumbers }
+        if (byVerse != null) return byVerse
+    }
+    return null
 }
 
 /**
@@ -869,10 +977,11 @@ class ReaderViewModel(
         scrollPermille: Int,
         visibleVerseNumber: Int?,
         visibleSnippet: String?,
+        existingMatch: BookmarkEntity? = null,
     ) {
         val current = _chapter.value ?: return
         val clamped = scrollPermille.coerceIn(0, 1000)
-        val matching = _chapterBookmarks.value
+        val matching = existingMatch ?: _chapterBookmarks.value
             .filter { abs(it.scrollPermille - clamped) <= BOOKMARK_PROXIMITY_PERMILLE }
             .minByOrNull { abs(it.scrollPermille - clamped) }
 
@@ -1231,14 +1340,62 @@ class ReaderScreen(
             }
         }
 
-        val isBookmarked by remember(scrollState, chapterBookmarks, pageMode, currentPageIdx, pages) {
-            derivedStateOf {
-                val permille = readCurrentPermille()
-                chapterBookmarks.any {
-                    abs(it.scrollPermille - permille) <= BOOKMARK_PROXIMITY_PERMILLE
-                }
+        var normalViewportHeightPx by remember { mutableIntStateOf(0) }
+        var fullViewportHeightPx by remember { mutableIntStateOf(0) }
+        LaunchedEffect(pagedViewportSize.height, isFullScreen) {
+            if (pagedViewportSize.height > 0) {
+                if (isFullScreen) fullViewportHeightPx = pagedViewportSize.height
+                else normalViewportHeightPx = pagedViewportSize.height
             }
         }
+        val defaultChromeDeltaPx = with(density) { 128.dp.roundToPx() }
+        val chromeDeltaPx = if (fullViewportHeightPx > normalViewportHeightPx && normalViewportHeightPx > 0) {
+            fullViewportHeightPx - normalViewportHeightPx
+        } else {
+            defaultChromeDeltaPx
+        }
+
+        val matchedBookmark by remember(
+            scrollState,
+            chapterBookmarks,
+            pageMode,
+            currentPageIdx,
+            pages,
+            isFullScreen,
+            chromeDeltaPx,
+            chapter?.verses,
+        ) {
+            derivedStateOf {
+                val curPage = pages.getOrNull(currentPageIdx)
+                val pageStart = curPage?.permilleStart ?: pagedAnchorPermille
+                val pageEnd = pages.getOrNull(currentPageIdx + 1)?.permilleStart ?: 1000
+                val isLastPage = pages.isEmpty() || currentPageIdx >= pages.lastIndex
+                val pageVerses = curPage?.slices?.mapNotNull { it.verseNumber }?.toSet().orEmpty()
+                val topVerses = if (pageMode == ReaderPageMode.SCROLL && chapter != null) {
+                    val scrollY = scrollState.value
+                    verseOffsets.entries
+                        .filter { it.value in (scrollY - 60)..(scrollY + 140) }
+                        .mapNotNull { chapter?.verses?.getOrNull(it.key)?.number }
+                        .toSet()
+                } else {
+                    emptySet()
+                }
+                findMatchingGospelBookmark(
+                    bookmarks = chapterBookmarks,
+                    isPagedMode = pageMode == ReaderPageMode.PAGED,
+                    pagePermilleStart = pageStart,
+                    pagePermilleEnd = pageEnd,
+                    isLastPage = isLastPage,
+                    pageVerseNumbers = pageVerses,
+                    scrollPx = scrollState.value,
+                    maxScrollPx = scrollState.maxValue,
+                    isFullScreen = isFullScreen,
+                    chromeDeltaPx = chromeDeltaPx,
+                    topVisibleVerseNumbers = topVerses,
+                )
+            }
+        }
+        val isBookmarked = matchedBookmark != null
 
         // Restore target scroll / page position (0 for new chapters, exact px when returning from
         // note editor, saved permille for bookmarks/flip-backs/mode/font changes)
@@ -1387,7 +1544,7 @@ class ReaderScreen(
             }
         }
 
-        val wheelScrollStepPx = with(density) { 34.dp.toPx() }
+        val wheelScrollStepPx = with(density) { 14.dp.toPx() }
         val wheelPageCallbacks = remember { WheelPageCallbacks() }
         wheelPageCallbacks.goNext = {
             if (activeSheetMusic) {
@@ -1481,14 +1638,22 @@ class ReaderScreen(
                                             dtSec = dtSec,
                                             maxScrollPx = target.maxValue.toFloat(),
                                         )
-                                        if (abs(step) > 0.01f) {
-                                            val atTop = step < 0f && target.value <= 0
-                                            val atBottom = step > 0f && target.value >= target.maxValue
+                                        val desiredInt = smoothWheelScroller.currentPx.roundToInt()
+                                            .coerceIn(0, target.maxValue)
+                                        val intDelta = desiredInt - target.value
+                                        if (intDelta != 0) {
+                                            val atTop = intDelta < 0 && target.value <= 0
+                                            val atBottom = intDelta > 0 && target.value >= target.maxValue
                                             if (atTop || atBottom) {
                                                 smoothWheelScroller.syncTo(target.value.toFloat())
                                                 break
                                             }
-                                            scrollBy(step)
+                                            scrollBy(intDelta.toFloat())
+                                        } else if (abs(step) > 0.01f &&
+                                            ((step < 0f && target.value <= 0) || (step > 0f && target.value >= target.maxValue))
+                                        ) {
+                                            smoothWheelScroller.syncTo(target.value.toFloat())
+                                            break
                                         }
                                         if (smoothWheelScroller.isSettled) break
                                     }
@@ -1504,12 +1669,14 @@ class ReaderScreen(
         val toggleCurrentBookmark: () -> Unit = {
             val currentChapter = chapter
             if (currentChapter != null) {
+                val existing = matchedBookmark
                 if (pageMode == ReaderPageMode.PAGED) {
                     val curPage = pages.getOrNull(currentPageIdx)
                     viewModel.toggleBookmark(
                         scrollPermille = readCurrentPermille(),
                         visibleVerseNumber = curPage?.firstVerseNumber,
                         visibleSnippet = curPage?.previewSnippet,
+                        existingMatch = existing,
                     )
                 } else {
                     val visibleIdx = verseOffsets.entries
@@ -1525,6 +1692,7 @@ class ReaderScreen(
                         scrollPermille = readCurrentPermille(),
                         visibleVerseNumber = visibleVerse?.number,
                         visibleSnippet = visibleVerse?.text,
+                        existingMatch = existing,
                     )
                 }
             }
@@ -2253,45 +2421,36 @@ class ReaderScreen(
                     val hudBg = LightThemeTokens.colors.background
                     val hudFg = LightThemeTokens.colors.content
 
-                    // Floating Top Status Strip
-                    Row(
+                    // Floating Top Bar — exact same LightTopBar layout & top-right bookmark ribbon as normal mode
+                    Column(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                            .background(hudBg, RoundedCornerShape(6.dp))
-                            .border(1.dp, hudFg.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
-                            .pointerInput(Unit) { detectTapGestures {} }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .background(hudBg.copy(alpha = 0.97f))
+                            .pointerInput(Unit) { detectTapGestures {} },
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            LightText(
-                                text = chapter?.title ?: "Reader",
-                                variant = LightTextVariant.Detail,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            LightText(
-                                text = if (batteryText != null) "$progressText • $batteryText" else progressText,
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .border(1.dp, hudFg.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
-                                .lightClickable {
+                        LightTopBar(
+                            leftButton = LightBarButton.Text(
+                                text = "Exit Full",
+                                onClick = {
                                     showFullScreenHud = false
                                     viewModel.toggleFullScreen()
-                                }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            LightText(text = "Exit Full", variant = LightTextVariant.Detail)
-                        }
+                                },
+                            ),
+                            center = LightTopBarCenter.TwoLineDetail(
+                                line1 = chapter?.title ?: "Reader",
+                                line2 = if (batteryText != null) "$progressText • $batteryText" else progressText,
+                            ),
+                            rightButton = LightBarButton.Icon(
+                                painter = bookmarkPainter,
+                                contentDescription = if (isBookmarked) "Bookmarked" else "Bookmark",
+                                onClick = toggleCurrentBookmark,
+                            ),
+                        )
+                        HorizontalDivider(
+                            color = hudFg.copy(alpha = 0.28f),
+                            thickness = 1.dp,
+                        )
                     }
 
                     // Floating Bottom Quick Controls Strip
@@ -2351,18 +2510,15 @@ class ReaderScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            HudChip(
-                                label = if (isBookmarked) "★ Bookmarked" else "☆ Bookmark",
-                                active = isBookmarked,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                toggleCurrentBookmark()
-                            }
                             if (activeSheetMusic) {
                                 HudChip(
                                     label = "Lyrics",
                                     modifier = Modifier.weight(1f),
                                 ) { viewModel.toggleSheetMusicMode() }
+                                HudChip(
+                                    label = if (sheetMusicPaperMode) "Dark" else "Paper",
+                                    modifier = Modifier.weight(1f),
+                                ) { viewModel.toggleSheetMusicPaperMode() }
                             } else {
                                 HudChip(
                                     label = pageMode.chipLabel,
@@ -2371,22 +2527,6 @@ class ReaderScreen(
                                 ) {
                                     viewModel.togglePageMode(readCurrentPermille())
                                 }
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (activeSheetMusic) {
-                                HudChip(
-                                    label = if (sheetMusicPaperMode) "Dark" else "Paper",
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    viewModel.toggleSheetMusicPaperMode()
-                                }
-                            } else {
                                 HudChip(
                                     label = "Font ${fontSize.displayLabel}",
                                     modifier = Modifier.weight(1f),
@@ -2395,7 +2535,7 @@ class ReaderScreen(
                                 }
                             }
                             HudChip(
-                                label = if (wheelControlsEnabled) "Wheel On" else "Wheel Off",
+                                label = if (wheelControlsEnabled) "Wheel" else "No Whl",
                                 active = wheelControlsEnabled,
                                 modifier = Modifier.weight(1f),
                             ) {
