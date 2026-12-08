@@ -1,5 +1,6 @@
 package com.thelightphone.gospellibrary.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -288,6 +289,15 @@ class SettingsScreen(
     override val viewModelClass: Class<SettingsViewModel>
         get() = SettingsViewModel::class.java
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyDown(keyCode, event)
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyMultiple(keyCode, repeatCount, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyUp(keyCode, event)
+
     override fun willShow() {
         super.willShow()
         isForegroundFlow.value = true
@@ -478,9 +488,9 @@ class SettingsScreen(
                                 )
                                 LightText(
                                     text = if (wheelControlsEnabled) {
-                                        "Click = next, 2× = previous, 3× = Wheel Mode. Scroll mode: turn wheel to glide smoothly."
+                                        "Click = next page/chapter, 2× = Wheel Mode menu. Scroll mode: turn wheel to glide smoothly."
                                     } else {
-                                        "Off — wheel stays set to LightOS brightness & flashlight. (3× click still opens Wheel Mode.)"
+                                        "Off — wheel turns stay set to LightOS brightness. (2× click opens Wheel Mode; flashlight disabled in-app.)"
                                     },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,

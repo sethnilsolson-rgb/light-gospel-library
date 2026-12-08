@@ -259,8 +259,8 @@ class HomeScreen(
         val wheelSensitivity by repository.wheelSensitivity.collectAsState()
         val haptic = LocalHapticFeedback.current
 
-        // Dedicated Wheel Mode (3x click wheel on Home -> stepped rotary Scripture & Library launcher)
-        var wheelModeOn by remember { mutableStateOf(false) }
+        // Dedicated Wheel Mode (2x click wheel on Home -> persistent rotary Scripture & Library launcher)
+        val wheelModeOn by WheelModeSession.active.collectAsState()
         var wheelStep by remember { mutableIntStateOf(0) } // 0=Home, 1=Volumes, 2=Books, 3=ChapterDial, 4=SensitivityDial
         var selectedVolumeId by remember { mutableStateOf<String?>(null) }
         var selectedBookId by remember { mutableStateOf<String?>(null) }
@@ -287,7 +287,7 @@ class HomeScreen(
         val volumeWheelItems = remember {
             StandardWorksData.volumes.map { v ->
                 WheelDialItem(v.id, v.title, trailing = "›")
-            }
+            } + WheelDialItem("back", "‹ Back", trailing = "Home")
         }
         val booksInSelectedVolume = remember(selectedVolumeId) {
             selectedVolumeId?.let { StandardWorksData.getBooksForVolume(it) } ?: emptyList()
@@ -295,7 +295,7 @@ class HomeScreen(
         val bookWheelItems = remember(booksInSelectedVolume) {
             booksInSelectedVolume.map { b ->
                 WheelDialItem(b.id, b.title, trailing = "${b.chapterCount} ch")
-            }
+            } + WheelDialItem("back", "‹ Back", trailing = "Volumes")
         }
         val activeSelectedBook = remember(selectedVolumeId, selectedBookId) {
             if (selectedVolumeId != null && selectedBookId != null) {
@@ -311,7 +311,7 @@ class HomeScreen(
 
         val handleWheelBack: () -> Unit = {
             when (wheelStep) {
-                0 -> wheelModeOn = false
+                0 -> WheelModeSession.set(false)
                 1 -> {
                     wheelStep = 0
                     wheelListIndex = 0
@@ -328,15 +328,17 @@ class HomeScreen(
                     wheelStep = 0
                     wheelListIndex = 0
                 }
-                else -> wheelModeOn = false
+                else -> WheelModeSession.set(false)
             }
         }
 
         val handleWheelActivate: (WheelDialItem) -> Unit = { item ->
-            when (wheelStep) {
+            if (item.id == "back") {
+                handleWheelBack()
+            } else when (wheelStep) {
                 0 -> when (item.id) {
                     "continue" -> lastRead?.let { recent ->
-                        wheelModeOn = false
+                        wheelStep = 0
                         navigateTo(screenFactory = { act -> ReaderScreen(act, recent.contentId, recent.scrollPermille) })
                     }
                     "scriptures" -> {
@@ -344,23 +346,23 @@ class HomeScreen(
                         wheelListIndex = 0
                     }
                     "cfm" -> {
-                        wheelModeOn = false
+                        WheelModeSession.set(false)
                         navigateTo(screenFactory = { act -> ComeFollowMeScreen(act) })
                     }
                     "bookmarks" -> {
-                        wheelModeOn = false
+                        WheelModeSession.set(false)
                         navigateTo(screenFactory = { act -> BookmarksScreen(act) })
                     }
                     "conference" -> {
-                        wheelModeOn = false
+                        WheelModeSession.set(false)
                         navigateTo(screenFactory = { act -> ConferenceListScreen(act) })
                     }
                     "hymns" -> {
-                        wheelModeOn = false
+                        WheelModeSession.set(false)
                         navigateTo(screenFactory = { act -> HymnListScreen(act, "hymns") })
                     }
                     "handbook" -> {
-                        wheelModeOn = false
+                        WheelModeSession.set(false)
                         navigateTo(screenFactory = { act -> HandbookListScreen(act) })
                     }
                     "sensitivity" -> {
@@ -387,7 +389,7 @@ class HomeScreen(
                     if (book != null) {
                         selectedBookId = book.id
                         if (book.chapterCount <= 1) {
-                            wheelModeOn = false
+                            wheelStep = 0
                             navigateTo(screenFactory = { act ->
                                 ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/1", 0)
                             })
@@ -431,7 +433,6 @@ class HomeScreen(
                     3 -> {
                         val book = activeSelectedBook
                         if (book != null) {
-                            wheelModeOn = false
                             wheelStep = 0
                             navigateTo(screenFactory = { act ->
                                 ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/$dialChapter", 0)
@@ -449,11 +450,8 @@ class HomeScreen(
                 }
             },
             onDoubleClick = {
-                if (wheelModeOn) handleWheelBack()
-            },
-            onTripleClick = {
-                wheelModeOn = !wheelModeOn
-                if (wheelModeOn) {
+                val next = WheelModeSession.toggle()
+                if (next) {
                     wheelStep = 0
                     wheelListIndex = 0
                 }
@@ -646,7 +644,6 @@ class HomeScreen(
                                 nextLabel = if (dialChapter < maxCh) "$unit ${dialChapter + 1}" else null,
                                 onConfirm = {
                                     if (book != null) {
-                                        wheelModeOn = false
                                         wheelStep = 0
                                         navigateTo(screenFactory = { act ->
                                             ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/$dialChapter", 0)
@@ -654,7 +651,7 @@ class HomeScreen(
                                     }
                                 },
                                 onBack = handleWheelBack,
-                                onExit = { wheelModeOn = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                         4 -> {
@@ -672,7 +669,7 @@ class HomeScreen(
                                     wheelStep = 0
                                 },
                                 onBack = handleWheelBack,
-                                onExit = { wheelModeOn = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                         else -> {
@@ -684,7 +681,7 @@ class HomeScreen(
                             val stepHint = when (wheelStep) {
                                 1 -> "STEP 1 OF 3 · VOLUME"
                                 2 -> "STEP 2 OF 3 · BOOK"
-                                else -> "WHEEL MODE · HOME"
+                                else -> "WHEEL MODE · HOME · 2× EXIT"
                             }
                             WheelModeScaffold(
                                 title = headerTitle,
@@ -694,7 +691,7 @@ class HomeScreen(
                                 onSelectIndex = { wheelListIndex = it },
                                 onActivate = handleWheelActivate,
                                 onBack = handleWheelBack,
-                                onExit = { wheelModeOn = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                     }

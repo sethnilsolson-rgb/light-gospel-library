@@ -1178,8 +1178,10 @@ class ReaderScreen(
             }
             return true
         }
-        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS && !wheelOverlayBlocked) {
-            if (event.repeatCount == 0) wheelActions.tryEmit(WheelReaderAction.NEXT_PAGE)
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) {
+            if (!wheelOverlayBlocked && event.repeatCount == 0) {
+                wheelActions.tryEmit(WheelReaderAction.NEXT_PAGE)
+            }
             return true
         }
         val action = resolveWheelReaderAction(
@@ -1198,6 +1200,7 @@ class ReaderScreen(
     }
 
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) return true
         if (wheelModeActive &&
             (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP || keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN)
         ) {
@@ -1225,14 +1228,11 @@ class ReaderScreen(
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) return true
         if (wheelModeActive &&
             (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP ||
-                keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN ||
-                keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS)
+                keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN)
         ) {
-            return true
-        }
-        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS && !wheelOverlayBlocked) {
             return true
         }
         val action = resolveWheelReaderAction(
@@ -1609,8 +1609,10 @@ class ReaderScreen(
         val showCustomTitleRow = showBibleTranslationToggle || showLanguageToggle
         val isOverlayOpen = heldWord != null || isLookingUp || lookupResult != null
 
+        val sessionWheelMode by WheelModeSession.active.collectAsState()
+
         // Sync live reader mode flags for synchronous hardware wheel routing
-        wheelControlsActive = wheelControlsEnabled
+        wheelControlsActive = wheelControlsEnabled || sessionWheelMode
         wheelPagedMode = pageMode == ReaderPageMode.PAGED
         wheelSheetMusic = activeSheetMusic
         wheelOverlayBlocked = isOverlayOpen || isSelectingNoteWords || composingNote != null
@@ -1653,12 +1655,16 @@ class ReaderScreen(
             chapter?.prevId,
             matchedBookmark,
             pageMode,
+            currentPageIdx,
             isFullScreen,
             fontSize,
             wheelSensitivity,
             wheelSpinAcceleration,
         ) {
             buildList {
+                if (pageMode == ReaderPageMode.PAGED && currentPageIdx > 0) {
+                    add(WheelDialItem("prev_page", "Previous Page", trailing = "‹"))
+                }
                 if (chapter?.nextId != null) {
                     add(WheelDialItem("next_ch", "Next Chapter", trailing = "›"))
                 }
@@ -1713,6 +1719,10 @@ class ReaderScreen(
 
         val activateReaderWheelItem: (WheelDialItem) -> Unit = { item ->
             when (item.id) {
+                "prev_page" -> {
+                    showWheelMode = false
+                    goPrevPageOrChapter()
+                }
                 "next_ch" -> {
                     showWheelMode = false
                     chapter?.nextId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
@@ -1764,7 +1774,7 @@ class ReaderScreen(
         val latestShowWheelMode by rememberUpdatedState(showWheelMode)
         val latestWheelMenuItems by rememberUpdatedState(wheelMenuItems)
         val latestActivateWheelItem by rememberUpdatedState(activateReaderWheelItem)
-        val latestWheelControlsEnabled by rememberUpdatedState(wheelControlsEnabled)
+        val latestWheelControlsEnabled by rememberUpdatedState(wheelControlsEnabled || sessionWheelMode)
         val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
         val multiClickClassifier = remember { WheelMultiClickClassifier() }
         val smoothWheelScroller = remember { SmoothWheelScrollEngine() }
@@ -1811,17 +1821,12 @@ class ReaderScreen(
                                 pendingWheelClickJob = wheelScope.launch {
                                     delay(WHEEL_TRIPLE_CLICK_WINDOW_MS)
                                     if (multiClickClassifier.commitPending(decision.pressedAtMs, 2)) {
-                                        if (latestShowWheelMode) {
-                                            showWheelMode = false
-                                        } else if (latestWheelControlsEnabled) {
-                                            smoothScrollJob?.cancel()
-                                            smoothScrollJob = null
-                                            smoothWheelScroller.reset()
-                                            wheelPageCallbacks.goPrev()
-                                        }
+                                        wheelMenuIndex = 0
+                                        showWheelMode = !latestShowWheelMode
                                     }
                                 }
                             }
+                            WheelPressDecision.TriggerDoubleNow,
                             WheelPressDecision.TriggerTripleNow -> {
                                 pendingWheelClickJob?.cancel()
                                 pendingWheelClickJob = null
@@ -2784,11 +2789,11 @@ class ReaderScreen(
                     }
                 }
 
-                // Clean Wheel Mode Quick Menu (3x click wheel to toggle)
+                // Clean Wheel Mode Quick Menu (2x click wheel to toggle)
                 if (showWheelMode) {
                     WheelModeScaffold(
                         title = chapter?.title ?: "Reader",
-                        stepHint = "WHEEL MODE · READER",
+                        stepHint = "WHEEL MODE · READER · 2× EXIT",
                         items = wheelMenuItems,
                         selectedIndex = wheelMenuIndex,
                         onSelectIndex = { wheelMenuIndex = it },

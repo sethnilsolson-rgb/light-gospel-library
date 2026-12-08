@@ -1,5 +1,6 @@
 package com.thelightphone.gospellibrary.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +43,15 @@ class ChapterPickerScreen(
 
     override val viewModelClass: Class<ChapterPickerViewModel>
         get() = ChapterPickerViewModel::class.java
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyDown(keyCode, event)
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyMultiple(keyCode, repeatCount, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyUp(keyCode, event)
 
     override fun willShow() {
         super.willShow()
