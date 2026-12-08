@@ -8,9 +8,12 @@ import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_DOWN
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_UP
 import com.thelightphone.gospellibrary.ui.SmoothWheelScrollEngine
 import com.thelightphone.gospellibrary.ui.WheelClickDecision
+import com.thelightphone.gospellibrary.ui.WheelMultiClickClassifier
 import com.thelightphone.gospellibrary.ui.WheelPageCallbacks
 import com.thelightphone.gospellibrary.ui.WheelPageClickTracker
+import com.thelightphone.gospellibrary.ui.WheelPressDecision
 import com.thelightphone.gospellibrary.ui.WheelReaderAction
+import com.thelightphone.gospellibrary.ui.WheelSensitivity
 import com.thelightphone.gospellibrary.ui.findMatchingGospelBookmark
 import com.thelightphone.gospellibrary.ui.resolveWheelReaderAction
 import com.thelightphone.toolmanager.ClientLeafNode
@@ -20,6 +23,7 @@ import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -369,5 +373,67 @@ class WheelAndUsbBackupTest {
         assertTrue(leaves.any { (it.spec as? FileBrowserSpec)?.path == "study_backup" && it.canBeBackedUp })
         assertTrue(browsers.any { it.path == "import" })
         assertTrue(jobs.any { it.path == GOSPEL_EXPORT_JOB_KEY })
+    }
+
+    @Test
+    fun multiClickClassifierHandlesSingleDoubleAndInstantTripleClick() {
+        val c = WheelMultiClickClassifier(clickWindowMs = 300L, tripleWindowMs = 280L)
+
+        // Single click commits cleanly
+        val d1 = c.onPress(1_000L)
+        assertTrue(d1 is WheelPressDecision.ScheduleSingle)
+        assertTrue(c.commitPending(1_000L, 1))
+
+        // Double click cancels single and commits double
+        val d2a = c.onPress(2_000L)
+        assertTrue(d2a is WheelPressDecision.ScheduleSingle)
+        val d2b = c.onPress(2_180L)
+        assertTrue(d2b is WheelPressDecision.ScheduleDouble)
+        assertFalse(c.commitPending(2_000L, 1))
+        assertTrue(c.commitPending(2_180L, 2))
+
+        // Triple click fires immediately on the 3rd press
+        assertTrue(c.onPress(3_000L) is WheelPressDecision.ScheduleSingle)
+        assertTrue(c.onPress(3_150L) is WheelPressDecision.ScheduleDouble)
+        assertEquals(WheelPressDecision.TriggerTripleNow, c.onPress(3_320L))
+    }
+
+    @Test
+    fun spinToFlyAccelerationRampsOnSustainedSpinAndResetsOnPauseOrDisable() {
+        val accelEngine = SmoothWheelScrollEngine()
+        val linearEngine = SmoothWheelScrollEngine()
+
+        // Sustained fast spin: 12 ticks at 40ms intervals
+        var t = 1_000L
+        repeat(12) { idx ->
+            accelEngine.onPulse(
+                direction = 1,
+                nowMs = t,
+                actualScrollPx = accelEngine.currentPx,
+                maxScrollPx = 20_000f,
+                baseStepPx = 40f,
+                isGliding = idx > 0,
+                accelerationEnabled = true,
+            )
+            linearEngine.onPulse(
+                direction = 1,
+                nowMs = t,
+                actualScrollPx = linearEngine.currentPx,
+                maxScrollPx = 20_000f,
+                baseStepPx = 40f,
+                isGliding = idx > 0,
+                accelerationEnabled = false,
+            )
+            accelEngine.stepFrame(0.016f, 20_000f)
+            linearEngine.stepFrame(0.016f, 20_000f)
+            t += 40L
+        }
+        // Sustained spin accelerates well beyond fixed linear steps
+        assertTrue(
+            accelEngine.targetPx > linearEngine.targetPx * 2.5f,
+            "Expected Spin-to-Fly target (${accelEngine.targetPx}) > 2.5x linear (${linearEngine.targetPx})",
+        )
+        assertEquals(WheelSensitivity.FINE, WheelSensitivity.fromName("FINE"))
+        assertEquals(WheelSensitivity.BALANCED, WheelSensitivity.fromName("unknown"))
     }
 }

@@ -1,5 +1,6 @@
 package com.thelightphone.gospellibrary.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -17,6 +18,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -215,6 +220,16 @@ class HomeScreen(
     }
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (wheelBridge.onKeyDown(keyCode, event)) true else super.onKeyDown(keyCode, event)
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean =
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) true else super.onKeyMultiple(keyCode, repeatCount, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        if (wheelBridge.onKeyUp(keyCode)) true else super.onKeyUp(keyCode, event)
 
     override fun willShow() {
         super.willShow()
@@ -241,7 +256,209 @@ class HomeScreen(
         val currentComeFollowMe by viewModel.currentComeFollowMe.collectAsState()
         val shortcut1 by viewModel.homeShortcut1.collectAsState()
         val shortcut2 by viewModel.homeShortcut2.collectAsState()
+        val wheelSensitivity by repository.wheelSensitivity.collectAsState()
         val haptic = LocalHapticFeedback.current
+
+        // Dedicated Wheel Mode (3x click wheel on Home -> stepped rotary Scripture & Library launcher)
+        var wheelModeOn by remember { mutableStateOf(false) }
+        var wheelStep by remember { mutableIntStateOf(0) } // 0=Home, 1=Volumes, 2=Books, 3=ChapterDial, 4=SensitivityDial
+        var selectedVolumeId by remember { mutableStateOf<String?>(null) }
+        var selectedBookId by remember { mutableStateOf<String?>(null) }
+        var wheelListIndex by remember { mutableIntStateOf(0) }
+        var dialChapter by remember { mutableIntStateOf(1) }
+        var dialSensIndex by remember { mutableIntStateOf(wheelSensitivity.ordinal) }
+
+        wheelBridge.captureTurns = wheelModeOn
+
+        val homeWheelItems = remember(lastRead, bookmarkCount, noteCount, currentComeFollowMe, wheelSensitivity) {
+            buildList {
+                lastRead?.let { recent ->
+                    add(WheelDialItem("continue", recent.title, subtitle = "Continue Reading", trailing = "›"))
+                }
+                add(WheelDialItem("scriptures", "Standard Works", subtitle = "Pick Volume → Book → Chapter", trailing = "›"))
+                add(WheelDialItem("cfm", "Come, Follow Me", subtitle = currentComeFollowMe?.reading ?: "Weekly Study", trailing = "›"))
+                add(WheelDialItem("bookmarks", "Bookmarks & Notes", trailing = "${bookmarkCount + noteCount}"))
+                add(WheelDialItem("conference", "General Conference", trailing = "›"))
+                add(WheelDialItem("hymns", "Hymns", trailing = "›"))
+                add(WheelDialItem("handbook", "General Handbook", trailing = "›"))
+                add(WheelDialItem("sensitivity", "Wheel Sensitivity", trailing = wheelSensitivity.label))
+            }
+        }
+        val volumeWheelItems = remember {
+            StandardWorksData.volumes.map { v ->
+                WheelDialItem(v.id, v.title, trailing = "›")
+            }
+        }
+        val booksInSelectedVolume = remember(selectedVolumeId) {
+            selectedVolumeId?.let { StandardWorksData.getBooksForVolume(it) } ?: emptyList()
+        }
+        val bookWheelItems = remember(booksInSelectedVolume) {
+            booksInSelectedVolume.map { b ->
+                WheelDialItem(b.id, b.title, trailing = "${b.chapterCount} ch")
+            }
+        }
+        val activeSelectedBook = remember(selectedVolumeId, selectedBookId) {
+            if (selectedVolumeId != null && selectedBookId != null) {
+                StandardWorksData.findBook(selectedVolumeId!!, selectedBookId!!)
+            } else null
+        }
+
+        val currentWheelItems = when (wheelStep) {
+            1 -> volumeWheelItems
+            2 -> bookWheelItems
+            else -> homeWheelItems
+        }
+
+        val handleWheelBack: () -> Unit = {
+            when (wheelStep) {
+                0 -> wheelModeOn = false
+                1 -> {
+                    wheelStep = 0
+                    wheelListIndex = 0
+                }
+                2 -> {
+                    wheelStep = 1
+                    wheelListIndex = 0
+                }
+                3 -> {
+                    wheelStep = if (selectedVolumeId == "dc") 1 else 2
+                    wheelListIndex = 0
+                }
+                4 -> {
+                    wheelStep = 0
+                    wheelListIndex = 0
+                }
+                else -> wheelModeOn = false
+            }
+        }
+
+        val handleWheelActivate: (WheelDialItem) -> Unit = { item ->
+            when (wheelStep) {
+                0 -> when (item.id) {
+                    "continue" -> lastRead?.let { recent ->
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> ReaderScreen(act, recent.contentId, recent.scrollPermille) })
+                    }
+                    "scriptures" -> {
+                        wheelStep = 1
+                        wheelListIndex = 0
+                    }
+                    "cfm" -> {
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> ComeFollowMeScreen(act) })
+                    }
+                    "bookmarks" -> {
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> BookmarksScreen(act) })
+                    }
+                    "conference" -> {
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> ConferenceListScreen(act) })
+                    }
+                    "hymns" -> {
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> HymnListScreen(act, "hymns") })
+                    }
+                    "handbook" -> {
+                        wheelModeOn = false
+                        navigateTo(screenFactory = { act -> HandbookListScreen(act) })
+                    }
+                    "sensitivity" -> {
+                        dialSensIndex = wheelSensitivity.ordinal
+                        wheelStep = 4
+                    }
+                }
+                1 -> {
+                    selectedVolumeId = item.id
+                    if (item.id == "dc") {
+                        val dcBook = StandardWorksData.getBooksForVolume("dc").firstOrNull()
+                        if (dcBook != null) {
+                            selectedBookId = dcBook.id
+                            dialChapter = 1
+                            wheelStep = 3
+                        }
+                    } else {
+                        wheelStep = 2
+                        wheelListIndex = 0
+                    }
+                }
+                2 -> {
+                    val book = selectedVolumeId?.let { StandardWorksData.findBook(it, item.id) }
+                    if (book != null) {
+                        selectedBookId = book.id
+                        if (book.chapterCount <= 1) {
+                            wheelModeOn = false
+                            navigateTo(screenFactory = { act ->
+                                ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/1", 0)
+                            })
+                        } else {
+                            dialChapter = 1
+                            wheelStep = 3
+                        }
+                    }
+                }
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (!wheelModeOn) return@WheelGestureEffect
+                when (wheelStep) {
+                    3 -> dialChapter = (dialChapter - 1).coerceAtLeast(1)
+                    4 -> dialSensIndex = (dialSensIndex - 1).coerceAtLeast(0)
+                    else -> if (currentWheelItems.isNotEmpty()) {
+                        wheelListIndex = (wheelListIndex - 1).coerceIn(0, currentWheelItems.lastIndex)
+                    }
+                }
+            },
+            onTurnDown = {
+                if (!wheelModeOn) return@WheelGestureEffect
+                when (wheelStep) {
+                    3 -> {
+                        val maxCh = activeSelectedBook?.chapterCount ?: 1
+                        dialChapter = (dialChapter + 1).coerceAtMost(maxCh)
+                    }
+                    4 -> dialSensIndex = (dialSensIndex + 1).coerceAtMost(WheelSensitivity.entries.lastIndex)
+                    else -> if (currentWheelItems.isNotEmpty()) {
+                        wheelListIndex = (wheelListIndex + 1).coerceIn(0, currentWheelItems.lastIndex)
+                    }
+                }
+            },
+            onSingleClick = {
+                if (!wheelModeOn) return@WheelGestureEffect
+                when (wheelStep) {
+                    3 -> {
+                        val book = activeSelectedBook
+                        if (book != null) {
+                            wheelModeOn = false
+                            wheelStep = 0
+                            navigateTo(screenFactory = { act ->
+                                ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/$dialChapter", 0)
+                            })
+                        }
+                    }
+                    4 -> {
+                        val chosen = WheelSensitivity.entries[dialSensIndex.coerceIn(0, WheelSensitivity.entries.lastIndex)]
+                        repository.setWheelSensitivity(chosen)
+                        wheelStep = 0
+                    }
+                    else -> if (currentWheelItems.isNotEmpty()) {
+                        handleWheelActivate(currentWheelItems[wheelListIndex.coerceIn(0, currentWheelItems.lastIndex)])
+                    }
+                }
+            },
+            onDoubleClick = {
+                if (wheelModeOn) handleWheelBack()
+            },
+            onTripleClick = {
+                wheelModeOn = !wheelModeOn
+                if (wheelModeOn) {
+                    wheelStep = 0
+                    wheelListIndex = 0
+                }
+            },
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -411,6 +628,75 @@ class HomeScreen(
                         )
 
                         Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
+
+                if (wheelModeOn) {
+                    when (wheelStep) {
+                        3 -> {
+                            val book = activeSelectedBook
+                            val maxCh = book?.chapterCount ?: 1
+                            val unit = if (selectedVolumeId == "dc") "Section" else "Chapter"
+                            WheelValueDial(
+                                title = book?.title ?: "Scripture",
+                                stepHint = "STEP 3 OF 3 · CHOOSE ${unit.uppercase()}",
+                                valueText = "$unit $dialChapter",
+                                subtitle = "of $maxCh",
+                                prevLabel = if (dialChapter > 1) "$unit ${dialChapter - 1}" else null,
+                                nextLabel = if (dialChapter < maxCh) "$unit ${dialChapter + 1}" else null,
+                                onConfirm = {
+                                    if (book != null) {
+                                        wheelModeOn = false
+                                        wheelStep = 0
+                                        navigateTo(screenFactory = { act ->
+                                            ReaderScreen(act, "scripture/${book.volumeId}/${book.id}/$dialChapter", 0)
+                                        })
+                                    }
+                                },
+                                onBack = handleWheelBack,
+                                onExit = { wheelModeOn = false },
+                            )
+                        }
+                        4 -> {
+                            val entries = WheelSensitivity.entries
+                            val cur = entries[dialSensIndex.coerceIn(0, entries.lastIndex)]
+                            WheelValueDial(
+                                title = "Wheel Sensitivity",
+                                stepHint = "WHEEL MODE · SCROLL SPEED",
+                                valueText = cur.label,
+                                subtitle = "${cur.stepDp.toInt()}dp base step",
+                                prevLabel = entries.getOrNull(dialSensIndex - 1)?.label,
+                                nextLabel = entries.getOrNull(dialSensIndex + 1)?.label,
+                                onConfirm = {
+                                    repository.setWheelSensitivity(cur)
+                                    wheelStep = 0
+                                },
+                                onBack = handleWheelBack,
+                                onExit = { wheelModeOn = false },
+                            )
+                        }
+                        else -> {
+                            val headerTitle = when (wheelStep) {
+                                1 -> "Standard Works"
+                                2 -> StandardWorksData.findVolume(selectedVolumeId.orEmpty())?.title ?: "Books"
+                                else -> "Gospel Library"
+                            }
+                            val stepHint = when (wheelStep) {
+                                1 -> "STEP 1 OF 3 · VOLUME"
+                                2 -> "STEP 2 OF 3 · BOOK"
+                                else -> "WHEEL MODE · HOME"
+                            }
+                            WheelModeScaffold(
+                                title = headerTitle,
+                                stepHint = stepHint,
+                                items = currentWheelItems,
+                                selectedIndex = wheelListIndex,
+                                onSelectIndex = { wheelListIndex = it },
+                                onActivate = handleWheelActivate,
+                                onBack = handleWheelBack,
+                                onExit = { wheelModeOn = false },
+                            )
+                        }
                     }
                 }
             }

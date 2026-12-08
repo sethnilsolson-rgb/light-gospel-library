@@ -23,6 +23,7 @@ import com.thelightphone.gospellibrary.model.HymnItem
 import com.thelightphone.gospellibrary.model.ReaderFontSize
 import com.thelightphone.gospellibrary.model.ReaderPageMode
 import com.thelightphone.gospellibrary.model.WordLookupResult
+import com.thelightphone.gospellibrary.ui.WheelSensitivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +79,8 @@ class GospelRepository(
     private val userModifiedShortcut2 = AtomicBoolean(false)
     private val userModifiedBibleTranslation = AtomicBoolean(false)
     private val userModifiedWheelControls = AtomicBoolean(false)
+    private val userModifiedWheelSensitivity = AtomicBoolean(false)
+    private val userModifiedWheelAcceleration = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
@@ -87,6 +90,12 @@ class GospelRepository(
 
     private val _wheelControlsEnabled = MutableStateFlow(true)
     val wheelControlsEnabled: StateFlow<Boolean> = _wheelControlsEnabled.asStateFlow()
+
+    private val _wheelSensitivity = MutableStateFlow(WheelSensitivity.BALANCED)
+    val wheelSensitivity: StateFlow<WheelSensitivity> = _wheelSensitivity.asStateFlow()
+
+    private val _wheelSpinAcceleration = MutableStateFlow(true)
+    val wheelSpinAcceleration: StateFlow<Boolean> = _wheelSpinAcceleration.asStateFlow()
 
     private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
     val homeShortcut1: StateFlow<HomeShortcut> = _homeShortcut1.asStateFlow()
@@ -168,6 +177,12 @@ class GospelRepository(
                             "wheelControlsEnabled" -> if (!userModifiedWheelControls.get()) {
                                 _wheelControlsEnabled.value = value.trim().lowercase() != "false"
                             }
+                            "wheelSensitivity" -> if (!userModifiedWheelSensitivity.get()) {
+                                _wheelSensitivity.value = WheelSensitivity.fromName(value)
+                            }
+                            "wheelSpinAcceleration" -> if (!userModifiedWheelAcceleration.get()) {
+                                _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
+                            }
                         }
                     }
                 }
@@ -182,6 +197,8 @@ class GospelRepository(
         shortcut2: HomeShortcut,
         bibleTranslation: BibleTranslation,
         wheelControls: Boolean,
+        wheelSens: WheelSensitivity,
+        wheelAccel: Boolean,
     ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
@@ -195,6 +212,8 @@ class GospelRepository(
                         append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
                         append("bibleTranslation=").append(bibleTranslation.id).append('\n')
                         append("wheelControlsEnabled=").append(wheelControls).append('\n')
+                        append("wheelSensitivity=").append(wheelSens.name).append('\n')
+                        append("wheelSpinAcceleration=").append(wheelAccel).append('\n')
                     },
                     Charsets.UTF_8,
                 )
@@ -209,6 +228,8 @@ class GospelRepository(
         val s2Snapshot = _homeShortcut2.value
         val bibleSnapshot = _activeBibleTranslation.value
         val wheelSnapshot = _wheelControlsEnabled.value
+        val sensSnapshot = _wheelSensitivity.value
+        val accelSnapshot = _wheelSpinAcceleration.value
         ioScope.launch {
             saveReaderPrefsToDisk(
                 modeSnapshot,
@@ -217,6 +238,8 @@ class GospelRepository(
                 s2Snapshot,
                 bibleSnapshot,
                 wheelSnapshot,
+                sensSnapshot,
+                accelSnapshot,
             )
         }
     }
@@ -229,6 +252,26 @@ class GospelRepository(
 
     fun toggleWheelControls() {
         setWheelControlsEnabled(!_wheelControlsEnabled.value)
+    }
+
+    fun setWheelSensitivity(sensitivity: WheelSensitivity) {
+        userModifiedWheelSensitivity.set(true)
+        _wheelSensitivity.value = sensitivity
+        persistCurrentPrefsAsync()
+    }
+
+    fun cycleWheelSensitivity() {
+        setWheelSensitivity(_wheelSensitivity.value.next())
+    }
+
+    fun setWheelSpinAcceleration(enabled: Boolean) {
+        userModifiedWheelAcceleration.set(true)
+        _wheelSpinAcceleration.value = enabled
+        persistCurrentPrefsAsync()
+    }
+
+    fun toggleWheelSpinAcceleration() {
+        setWheelSpinAcceleration(!_wheelSpinAcceleration.value)
     }
 
     fun refreshDownloadedBibleTranslations() {

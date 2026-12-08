@@ -198,6 +198,7 @@ internal class SmoothWheelScrollEngine(
         private set
     private var lastPulseAtMs: Long = 0L
     private var lastDirection: Int = 0
+    private var spinStreak: Int = 0
 
     val isSettled: Boolean
         get() = abs(targetPx - currentPx) < settleEpsilonPx &&
@@ -211,6 +212,7 @@ internal class SmoothWheelScrollEngine(
         baseStepPx: Float,
         isGliding: Boolean,
         maxLookaheadPx: Float = baseStepPx * 28f,
+        accelerationEnabled: Boolean = true,
     ): Boolean {
         if (direction == 0 || maxScrollPx <= 0f || baseStepPx <= 0f) return false
         val clampedActual = actualScrollPx.coerceIn(0f, maxScrollPx)
@@ -229,6 +231,7 @@ internal class SmoothWheelScrollEngine(
         if (reversed) {
             targetPx = currentPx
             velocityPxPerSec = 0f
+            spinStreak = 0
         }
 
         val dtMs = if (lastPulseAtMs > 0L && lastDirection == direction && !reversed) {
@@ -236,16 +239,42 @@ internal class SmoothWheelScrollEngine(
         } else {
             Long.MAX_VALUE
         }
-        val speedMultiplier = if (dtMs >= 160L) {
+
+        if (dtMs < 240L && !reversed) {
+            spinStreak = (spinStreak + 1).coerceAtMost(32)
+        } else {
+            spinStreak = 0
+        }
+
+        val speedMultiplier = if (!accelerationEnabled) {
             1.0f
         } else {
-            val t = ((160f - dtMs.toFloat()) / 140f).coerceIn(0f, 1f)
-            1.0f + (t * t) * 2.2f
+            val cadenceBoost = if (dtMs >= 160L) {
+                1.0f
+            } else {
+                val t = ((160f - dtMs.toFloat()) / 140f).coerceIn(0f, 1f)
+                1.0f + (t * t) * 2.0f
+            }
+            val cruiseBoost = if (spinStreak <= 3) {
+                1.0f
+            } else {
+                val s = ((spinStreak - 3).toFloat() / 14f).coerceIn(0f, 1f)
+                1.0f + (s * s) * 4.5f
+            }
+            (cadenceBoost * cruiseBoost).coerceAtMost(10.0f)
         }
+
+        val effectiveLookahead = if (accelerationEnabled && spinStreak > 3) {
+            val s = ((spinStreak - 3).toFloat() / 14f).coerceIn(0f, 1f)
+            maxOf(maxLookaheadPx, baseStepPx * (28f + s * 96f))
+        } else {
+            maxLookaheadPx
+        }
+
         val step = baseStepPx * speedMultiplier
         val rawTarget = targetPx + if (direction > 0) step else -step
-        val lookaheadMin = (currentPx - maxLookaheadPx).coerceAtLeast(0f)
-        val lookaheadMax = (currentPx + maxLookaheadPx).coerceAtMost(maxScrollPx)
+        val lookaheadMin = (currentPx - effectiveLookahead).coerceAtLeast(0f)
+        val lookaheadMax = (currentPx + effectiveLookahead).coerceAtMost(maxScrollPx)
         targetPx = rawTarget.coerceIn(lookaheadMin, lookaheadMax)
 
         lastPulseAtMs = nowMs
@@ -281,6 +310,7 @@ internal class SmoothWheelScrollEngine(
         targetPx = actualScrollPx
         velocityPxPerSec = 0f
         lastDirection = 0
+        spinStreak = 0
     }
 
     fun reset() {
@@ -289,6 +319,7 @@ internal class SmoothWheelScrollEngine(
         velocityPxPerSec = 0f
         lastPulseAtMs = 0L
         lastDirection = 0
+        spinStreak = 0
     }
 }
 
@@ -496,6 +527,11 @@ class ReaderViewModel(
     val fontSize: StateFlow<ReaderFontSize> = repository.fontSize
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
+    val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
+    val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
+
+    fun cycleWheelSensitivity() = repository.cycleWheelSensitivity()
+    fun toggleWheelSpinAcceleration() = repository.toggleWheelSpinAcceleration()
 
     private val _isFullScreen = MutableStateFlow(false)
     val isFullScreen: StateFlow<Boolean> = _isFullScreen.asStateFlow()
@@ -1123,7 +1159,29 @@ class ReaderScreen(
     @Volatile
     private var wheelOverlayBlocked: Boolean = false
 
+    @Volatile
+    private var wheelModeActive: Boolean = false
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelModeActive &&
+            (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP ||
+                keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN ||
+                keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS)
+        ) {
+            val mapped = when (keyCode) {
+                LIGHT_KEYCODE_ROTARY_TURN_UP -> WheelReaderAction.SCROLL_UP
+                LIGHT_KEYCODE_ROTARY_TURN_DOWN -> WheelReaderAction.SCROLL_DOWN
+                else -> WheelReaderAction.NEXT_PAGE
+            }
+            if (mapped != WheelReaderAction.NEXT_PAGE || event.repeatCount == 0) {
+                wheelActions.tryEmit(mapped)
+            }
+            return true
+        }
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS && !wheelOverlayBlocked) {
+            if (event.repeatCount == 0) wheelActions.tryEmit(WheelReaderAction.NEXT_PAGE)
+            return true
+        }
         val action = resolveWheelReaderAction(
             keyCode = keyCode,
             wheelControlsEnabled = wheelControlsActive,
@@ -1140,6 +1198,17 @@ class ReaderScreen(
     }
 
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelModeActive &&
+            (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP || keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN)
+        ) {
+            val mapped = if (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP) {
+                WheelReaderAction.SCROLL_UP
+            } else {
+                WheelReaderAction.SCROLL_DOWN
+            }
+            repeat(repeatCount.coerceIn(1, 4)) { wheelActions.tryEmit(mapped) }
+            return true
+        }
         val action = resolveWheelReaderAction(
             keyCode = keyCode,
             wheelControlsEnabled = wheelControlsActive,
@@ -1156,6 +1225,16 @@ class ReaderScreen(
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelModeActive &&
+            (keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP ||
+                keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN ||
+                keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS)
+        ) {
+            return true
+        }
+        if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS && !wheelOverlayBlocked) {
+            return true
+        }
         val action = resolveWheelReaderAction(
             keyCode = keyCode,
             wheelControlsEnabled = wheelControlsActive,
@@ -1225,7 +1304,11 @@ class ReaderScreen(
         val fontSize by viewModel.fontSize.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
+        val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
+        val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
         val isFullScreen by viewModel.isFullScreen.collectAsState()
+        var showWheelMode by remember { mutableStateOf(false) }
+        var wheelMenuIndex by remember { mutableIntStateOf(0) }
         var showFullScreenHud by remember { mutableStateOf(false) }
         var hudBattery by remember { mutableStateOf<BatteryStatus?>(null) }
         val availableLanguages by viewModel.availableLanguages.collectAsState()
@@ -1531,6 +1614,7 @@ class ReaderScreen(
         wheelPagedMode = pageMode == ReaderPageMode.PAGED
         wheelSheetMusic = activeSheetMusic
         wheelOverlayBlocked = isOverlayOpen || isSelectingNoteWords || composingNote != null
+        wheelModeActive = showWheelMode
 
         LaunchedEffect(isFullScreen, isOverlayOpen, isSelectingNoteWords) {
             if (!isFullScreen || isOverlayOpen || isSelectingNoteWords) {
@@ -1544,7 +1628,9 @@ class ReaderScreen(
             }
         }
 
-        val wheelScrollStepPx = with(density) { 14.dp.toPx() }
+        val wheelScrollStepPx = with(density) { wheelSensitivity.stepDp.dp.toPx() }
+        val latestWheelScrollStepPx by rememberUpdatedState(wheelScrollStepPx)
+        val latestWheelSpinAccel by rememberUpdatedState(wheelSpinAcceleration)
         val wheelPageCallbacks = remember { WheelPageCallbacks() }
         wheelPageCallbacks.goNext = {
             if (activeSheetMusic) {
@@ -1560,17 +1646,135 @@ class ReaderScreen(
                 goPrevPageOrChapter()
             }
         }
+
+        val wheelMenuItems = remember(
+            chapter?.id,
+            chapter?.nextId,
+            chapter?.prevId,
+            matchedBookmark,
+            pageMode,
+            isFullScreen,
+            fontSize,
+            wheelSensitivity,
+            wheelSpinAcceleration,
+        ) {
+            buildList {
+                if (chapter?.nextId != null) {
+                    add(WheelDialItem("next_ch", "Next Chapter", trailing = "›"))
+                }
+                if (chapter?.prevId != null) {
+                    add(WheelDialItem("prev_ch", "Previous Chapter", trailing = "‹"))
+                }
+                add(
+                    WheelDialItem(
+                        id = "bookmark",
+                        title = if (matchedBookmark != null) "Remove Bookmark" else "Add Bookmark",
+                        trailing = if (matchedBookmark != null) "Saved" else "Save",
+                    )
+                )
+                add(
+                    WheelDialItem(
+                        id = "mode",
+                        title = "Reading Mode",
+                        trailing = pageMode.chipLabel,
+                    )
+                )
+                add(
+                    WheelDialItem(
+                        id = "fullscreen",
+                        title = if (isFullScreen) "Exit Full-Screen" else "Full-Screen",
+                        trailing = if (isFullScreen) "ON" else "OFF",
+                    )
+                )
+                add(
+                    WheelDialItem(
+                        id = "sensitivity",
+                        title = "Wheel Sensitivity",
+                        trailing = wheelSensitivity.label,
+                    )
+                )
+                add(
+                    WheelDialItem(
+                        id = "accel",
+                        title = "Spin-to-Fly Speedup",
+                        trailing = if (wheelSpinAcceleration) "ON" else "OFF",
+                    )
+                )
+                add(
+                    WheelDialItem(
+                        id = "font",
+                        title = "Text Size",
+                        trailing = fontSize.displayLabel,
+                    )
+                )
+                add(WheelDialItem("library", "Back to Library", trailing = "‹"))
+            }
+        }
+
+        val activateReaderWheelItem: (WheelDialItem) -> Unit = { item ->
+            when (item.id) {
+                "next_ch" -> {
+                    showWheelMode = false
+                    chapter?.nextId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+                }
+                "prev_ch" -> {
+                    showWheelMode = false
+                    chapter?.prevId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+                }
+                "bookmark" -> {
+                    val cur = chapter
+                    if (cur != null) {
+                        val existing = matchedBookmark
+                        if (pageMode == ReaderPageMode.PAGED) {
+                            val curPage = pages.getOrNull(currentPageIdx)
+                            viewModel.toggleBookmark(
+                                scrollPermille = readCurrentPermille(),
+                                visibleVerseNumber = curPage?.firstVerseNumber,
+                                visibleSnippet = curPage?.previewSnippet,
+                                existingMatch = existing,
+                            )
+                        } else {
+                            val visibleIdx = verseOffsets.entries
+                                .filter { it.value <= scrollState.value + 60 }
+                                .maxByOrNull { it.value }
+                                ?.key
+                                ?: 0
+                            val visibleVerse = cur.verses.getOrNull(visibleIdx)
+                            viewModel.toggleBookmark(
+                                scrollPermille = readCurrentPermille(),
+                                visibleVerseNumber = visibleVerse?.number,
+                                visibleSnippet = visibleVerse?.text,
+                                existingMatch = existing,
+                            )
+                        }
+                    }
+                }
+                "mode" -> viewModel.togglePageMode(readCurrentPermille())
+                "fullscreen" -> viewModel.toggleFullScreen()
+                "sensitivity" -> viewModel.cycleWheelSensitivity()
+                "accel" -> viewModel.toggleWheelSpinAcceleration()
+                "font" -> viewModel.cycleFontSize(readCurrentPermille())
+                "library" -> {
+                    showWheelMode = false
+                    goBack()
+                }
+            }
+        }
+
+        val latestShowWheelMode by rememberUpdatedState(showWheelMode)
+        val latestWheelMenuItems by rememberUpdatedState(wheelMenuItems)
+        val latestActivateWheelItem by rememberUpdatedState(activateReaderWheelItem)
         val latestWheelControlsEnabled by rememberUpdatedState(wheelControlsEnabled)
         val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
-        val wheelClickTracker = remember { WheelPageClickTracker() }
+        val multiClickClassifier = remember { WheelMultiClickClassifier() }
         val smoothWheelScroller = remember { SmoothWheelScrollEngine() }
-        var pendingSingleWheelClickJob by remember { mutableStateOf<Job?>(null) }
+        var pendingWheelClickJob by remember { mutableStateOf<Job?>(null) }
         var smoothScrollJob by remember { mutableStateOf<Job?>(null) }
 
         LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled, chapter?.id) {
-            pendingSingleWheelClickJob?.cancel()
-            pendingSingleWheelClickJob = null
-            wheelClickTracker.reset()
+            pendingWheelClickJob?.cancel()
+            pendingWheelClickJob = null
+            multiClickClassifier.reset()
             smoothScrollJob?.cancel()
             smoothScrollJob = null
             smoothWheelScroller.reset()
@@ -1582,80 +1786,108 @@ class ReaderScreen(
                 when (action) {
                     WheelReaderAction.NEXT_PAGE -> {
                         val nowMs = android.os.SystemClock.uptimeMillis()
-                        when (wheelClickTracker.onPress(nowMs)) {
-                            WheelClickDecision.SCHEDULE_NEXT_PAGE -> {
-                                pendingSingleWheelClickJob?.cancel()
-                                pendingSingleWheelClickJob = wheelScope.launch {
-                                    delay(WHEEL_DOUBLE_CLICK_WINDOW_MS)
-                                    if (wheelClickTracker.onSingleClickCommitted(nowMs) &&
-                                        latestWheelControlsEnabled
-                                    ) {
-                                        smoothScrollJob?.cancel()
-                                        smoothScrollJob = null
-                                        smoothWheelScroller.reset()
-                                        wheelPageCallbacks.goNext()
+                        when (val decision = multiClickClassifier.onPress(nowMs)) {
+                            is WheelPressDecision.ScheduleSingle -> {
+                                pendingWheelClickJob?.cancel()
+                                pendingWheelClickJob = wheelScope.launch {
+                                    delay(WHEEL_CLICK_WINDOW_MS)
+                                    if (multiClickClassifier.commitPending(decision.pressedAtMs, 1)) {
+                                        if (latestShowWheelMode) {
+                                            val items = latestWheelMenuItems
+                                            if (items.isNotEmpty()) {
+                                                latestActivateWheelItem(items[wheelMenuIndex.coerceIn(0, items.lastIndex)])
+                                            }
+                                        } else if (latestWheelControlsEnabled) {
+                                            smoothScrollJob?.cancel()
+                                            smoothScrollJob = null
+                                            smoothWheelScroller.reset()
+                                            wheelPageCallbacks.goNext()
+                                        }
                                     }
                                 }
                             }
-                            WheelClickDecision.TRIGGER_PREV_PAGE -> {
-                                pendingSingleWheelClickJob?.cancel()
-                                pendingSingleWheelClickJob = null
-                                if (latestWheelControlsEnabled) {
-                                    smoothScrollJob?.cancel()
-                                    smoothScrollJob = null
-                                    smoothWheelScroller.reset()
-                                    wheelPageCallbacks.goPrev()
+                            is WheelPressDecision.ScheduleDouble -> {
+                                pendingWheelClickJob?.cancel()
+                                pendingWheelClickJob = wheelScope.launch {
+                                    delay(WHEEL_TRIPLE_CLICK_WINDOW_MS)
+                                    if (multiClickClassifier.commitPending(decision.pressedAtMs, 2)) {
+                                        if (latestShowWheelMode) {
+                                            showWheelMode = false
+                                        } else if (latestWheelControlsEnabled) {
+                                            smoothScrollJob?.cancel()
+                                            smoothScrollJob = null
+                                            smoothWheelScroller.reset()
+                                            wheelPageCallbacks.goPrev()
+                                        }
+                                    }
                                 }
+                            }
+                            WheelPressDecision.TriggerTripleNow -> {
+                                pendingWheelClickJob?.cancel()
+                                pendingWheelClickJob = null
+                                smoothScrollJob?.cancel()
+                                smoothScrollJob = null
+                                smoothWheelScroller.reset()
+                                wheelMenuIndex = 0
+                                showWheelMode = !latestShowWheelMode
                             }
                         }
                     }
                     WheelReaderAction.SCROLL_UP,
                     WheelReaderAction.SCROLL_DOWN -> {
                         val direction = if (action == WheelReaderAction.SCROLL_DOWN) 1 else -1
-                        val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
-                        val needsGlide = smoothWheelScroller.onPulse(
-                            direction = direction,
-                            nowMs = android.os.SystemClock.uptimeMillis(),
-                            actualScrollPx = target.value.toFloat(),
-                            maxScrollPx = target.maxValue.toFloat(),
-                            baseStepPx = wheelScrollStepPx,
-                            isGliding = smoothScrollJob?.isActive == true,
-                        )
-                        if (needsGlide && smoothScrollJob?.isActive != true) {
-                            smoothScrollJob = wheelScope.launch {
-                                target.scroll(MutatePriority.Default) {
-                                    var lastFrameNanos = 0L
-                                    while (true) {
-                                        val frameNanos = withFrameNanos { it }
-                                        val dtSec = if (lastFrameNanos == 0L) {
-                                            1f / 60f
-                                        } else {
-                                            ((frameNanos - lastFrameNanos) / 1_000_000_000f)
-                                                .coerceIn(0.001f, 0.05f)
-                                        }
-                                        lastFrameNanos = frameNanos
-                                        val step = smoothWheelScroller.stepFrame(
-                                            dtSec = dtSec,
-                                            maxScrollPx = target.maxValue.toFloat(),
-                                        )
-                                        val desiredInt = smoothWheelScroller.currentPx.roundToInt()
-                                            .coerceIn(0, target.maxValue)
-                                        val intDelta = desiredInt - target.value
-                                        if (intDelta != 0) {
-                                            val atTop = intDelta < 0 && target.value <= 0
-                                            val atBottom = intDelta > 0 && target.value >= target.maxValue
-                                            if (atTop || atBottom) {
+                        if (latestShowWheelMode) {
+                            val size = latestWheelMenuItems.size
+                            if (size > 0) {
+                                wheelMenuIndex = (wheelMenuIndex + direction).coerceIn(0, size - 1)
+                            }
+                        } else {
+                            val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
+                            val needsGlide = smoothWheelScroller.onPulse(
+                                direction = direction,
+                                nowMs = android.os.SystemClock.uptimeMillis(),
+                                actualScrollPx = target.value.toFloat(),
+                                maxScrollPx = target.maxValue.toFloat(),
+                                baseStepPx = latestWheelScrollStepPx,
+                                isGliding = smoothScrollJob?.isActive == true,
+                                accelerationEnabled = latestWheelSpinAccel,
+                            )
+                            if (needsGlide && smoothScrollJob?.isActive != true) {
+                                smoothScrollJob = wheelScope.launch {
+                                    target.scroll(MutatePriority.Default) {
+                                        var lastFrameNanos = 0L
+                                        while (true) {
+                                            val frameNanos = withFrameNanos { it }
+                                            val dtSec = if (lastFrameNanos == 0L) {
+                                                1f / 60f
+                                            } else {
+                                                ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                                                    .coerceIn(0.001f, 0.05f)
+                                            }
+                                            lastFrameNanos = frameNanos
+                                            val step = smoothWheelScroller.stepFrame(
+                                                dtSec = dtSec,
+                                                maxScrollPx = target.maxValue.toFloat(),
+                                            )
+                                            val desiredInt = smoothWheelScroller.currentPx.roundToInt()
+                                                .coerceIn(0, target.maxValue)
+                                            val intDelta = desiredInt - target.value
+                                            if (intDelta != 0) {
+                                                val atTop = intDelta < 0 && target.value <= 0
+                                                val atBottom = intDelta > 0 && target.value >= target.maxValue
+                                                if (atTop || atBottom) {
+                                                    smoothWheelScroller.syncTo(target.value.toFloat())
+                                                    break
+                                                }
+                                                scrollBy(intDelta.toFloat())
+                                            } else if (abs(step) > 0.01f &&
+                                                ((step < 0f && target.value <= 0) || (step > 0f && target.value >= target.maxValue))
+                                            ) {
                                                 smoothWheelScroller.syncTo(target.value.toFloat())
                                                 break
                                             }
-                                            scrollBy(intDelta.toFloat())
-                                        } else if (abs(step) > 0.01f &&
-                                            ((step < 0f && target.value <= 0) || (step > 0f && target.value >= target.maxValue))
-                                        ) {
-                                            smoothWheelScroller.syncTo(target.value.toFloat())
-                                            break
+                                            if (smoothWheelScroller.isSettled) break
                                         }
-                                        if (smoothWheelScroller.isSettled) break
                                     }
                                 }
                             }
@@ -2550,6 +2782,20 @@ class ReaderScreen(
                             }
                         }
                     }
+                }
+
+                // Clean Wheel Mode Quick Menu (3x click wheel to toggle)
+                if (showWheelMode) {
+                    WheelModeScaffold(
+                        title = chapter?.title ?: "Reader",
+                        stepHint = "WHEEL MODE · READER",
+                        items = wheelMenuItems,
+                        selectedIndex = wheelMenuIndex,
+                        onSelectIndex = { wheelMenuIndex = it },
+                        onActivate = activateReaderWheelItem,
+                        onBack = { showWheelMode = false },
+                        onExit = { showWheelMode = false },
+                    )
                 }
 
                 // Press-and-Hold Word Dictionary + Add Note Overlay Card

@@ -65,6 +65,8 @@ class SettingsViewModel(
 
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
+    val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
+    val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
     val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
     val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
     val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
@@ -245,6 +247,14 @@ class SettingsViewModel(
     fun selectActiveBibleTranslation(translation: BibleTranslation) {
         repository.setActiveBibleTranslation(translation)
     }
+
+    fun cycleWheelSensitivity() {
+        repository.cycleWheelSensitivity()
+    }
+
+    fun toggleWheelSpinAcceleration() {
+        repository.toggleWheelSpinAcceleration()
+    }
 }
 
 class SettingsScreen(
@@ -303,6 +313,8 @@ class SettingsScreen(
         val activeLanguageCode by viewModel.activeLanguageCode.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
+        val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
+        val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
         val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
         val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
         val downloadedBibleTranslations by viewModel.downloadedBibleTranslations.collectAsState()
@@ -466,9 +478,9 @@ class SettingsScreen(
                                 )
                                 LightText(
                                     text = if (wheelControlsEnabled) {
-                                        "Click = next page/chapter, double-click = previous (no haptics). Scroll & Sheet Music: turn wheel to glide smoothly."
+                                        "Click = next, 2× = previous, 3× = Wheel Mode. Scroll mode: turn wheel to glide smoothly."
                                     } else {
-                                        "Off — wheel stays set to LightOS brightness & flashlight."
+                                        "Off — wheel stays set to LightOS brightness & flashlight. (3× click still opens Wheel Mode.)"
                                     },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
@@ -480,6 +492,78 @@ class SettingsScreen(
                                 label = if (wheelControlsEnabled) "ON" else "OFF",
                                 highlighted = wheelControlsEnabled,
                                 onClick = { viewModel.toggleWheelControls() }
+                            )
+                        }
+
+                        // WHEEL SENSITIVITY
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable { viewModel.cycleWheelSensitivity() }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = "Wheel Sensitivity",
+                                    variant = LightTextVariant.Subheading
+                                )
+                                LightText(
+                                    text = "Base scroll step per click (${wheelSensitivity.stepDp.toInt()}dp). Tap to cycle Ultra-Fine to Turbo.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = wheelSensitivity.label,
+                                highlighted = true,
+                                onClick = { viewModel.cycleWheelSensitivity() }
+                            )
+                        }
+
+                        // SPIN-TO-FLY ACCELERATION
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable { viewModel.toggleWheelSpinAcceleration() }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = "Spin-to-Fly Acceleration",
+                                    variant = LightTextVariant.Subheading
+                                )
+                                LightText(
+                                    text = if (wheelSpinAcceleration) {
+                                        "Slow turns = pinpoint line precision; continuous spinning ramps up fast to fly through long chapters."
+                                    } else {
+                                        "Off — every wheel click scrolls the exact same fixed distance."
+                                    },
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = if (wheelSpinAcceleration) "ON" else "OFF",
+                                highlighted = wheelSpinAcceleration,
+                                onClick = { viewModel.toggleWheelSpinAcceleration() }
                             )
                         }
 
