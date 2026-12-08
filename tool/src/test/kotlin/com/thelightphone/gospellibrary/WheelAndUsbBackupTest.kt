@@ -6,7 +6,9 @@ import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_BUTTON_PRESS
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_DOWN
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_UP
+import com.thelightphone.gospellibrary.ui.SmoothWheelScrollEngine
 import com.thelightphone.gospellibrary.ui.WheelClickDecision
+import com.thelightphone.gospellibrary.ui.WheelPageCallbacks
 import com.thelightphone.gospellibrary.ui.WheelPageClickTracker
 import com.thelightphone.gospellibrary.ui.WheelReaderAction
 import com.thelightphone.gospellibrary.ui.resolveWheelReaderAction
@@ -135,6 +137,81 @@ class WheelAndUsbBackupTest {
         assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(4_500L))
         assertEquals(false, tracker.onSingleClickCommitted(4_000L))
         assertTrue(tracker.onSingleClickCommitted(4_500L))
+    }
+
+    @Test
+    fun smoothWheelScrollEngineEasesGraduallyAndReversesImmediately() {
+        val engine = SmoothWheelScrollEngine()
+        val needsGlide = engine.onPulse(
+            direction = 1,
+            nowMs = 1_000L,
+            actualScrollPx = 0f,
+            maxScrollPx = 3_000f,
+            baseStepPx = 100f,
+            isGliding = false,
+        )
+        assertTrue(needsGlide)
+        assertEquals(100f, engine.targetPx, 0.01f)
+
+        // First 60fps frame moves a smooth fraction (~23px), never teleporting the full 100px
+        val firstStep = engine.stepFrame(dtSec = 1f / 60f, maxScrollPx = 3_000f)
+        assertTrue(firstStep in 15f..35f, "Expected smooth first-frame step, got $firstStep")
+
+        // Converges cleanly to target without overshoot
+        var total = firstStep
+        repeat(40) {
+            if (!engine.isSettled) {
+                total += engine.stepFrame(dtSec = 1f / 60f, maxScrollPx = 3_000f)
+            }
+        }
+        assertTrue(engine.isSettled)
+        assertEquals(100f, total, 1.0f)
+
+        // Rapid continuous pulses accumulate smoothly and reverse immediately on opposite turn
+        engine.onPulse(1, 2_000L, 100f, 3_000f, 100f, isGliding = false)
+        engine.onPulse(1, 2_030L, 100f, 3_000f, 100f, isGliding = true)
+        assertTrue(engine.targetPx > 250f)
+
+        engine.onPulse(-1, 2_060L, 100f, 3_000f, 100f, isGliding = true)
+        assertEquals(0f, engine.targetPx, 0.01f)
+    }
+
+    @Test
+    fun wheelPageCallbacksAlwaysInvokeLatestPaginatedClosure() {
+        val callbacks = WheelPageCallbacks()
+        var currentPage = 0
+        val totalPages = 5
+        var chapterAdvances = 0
+
+        fun rebind() {
+            val capturedPage = currentPage
+            callbacks.goNext = {
+                if (capturedPage < totalPages - 1) {
+                    currentPage = capturedPage + 1
+                } else {
+                    chapterAdvances += 1
+                }
+            }
+            callbacks.goPrev = {
+                if (capturedPage > 0) {
+                    currentPage = capturedPage - 1
+                }
+            }
+        }
+
+        rebind()
+        callbacks.goNext()
+        assertEquals(1, currentPage)
+        assertEquals(0, chapterAdvances)
+
+        rebind()
+        callbacks.goNext()
+        assertEquals(2, currentPage)
+        assertEquals(0, chapterAdvances)
+
+        rebind()
+        callbacks.goPrev()
+        assertEquals(1, currentPage)
     }
 
     @Test

@@ -466,9 +466,9 @@ class SettingsScreen(
                                 )
                                 LightText(
                                     text = if (wheelControlsEnabled) {
-                                        "Pages: click = next page, double-click = previous page. Scroll & Sheet Music: turn wheel to scroll."
+                                        "Pages: click = next page, double-click = previous page (no haptics). Scroll & Sheet Music: turn wheel to glide smoothly."
                                     } else {
-                                        "Off — wheel stays set to LightOS brightness & flashlight."
+                                        "Off by default — wheel stays set to LightOS brightness & flashlight."
                                     },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,

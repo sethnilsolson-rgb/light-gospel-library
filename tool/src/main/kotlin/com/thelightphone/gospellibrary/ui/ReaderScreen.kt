@@ -2,10 +2,10 @@ package com.thelightphone.gospellibrary.ui
 
 import android.graphics.Bitmap
 import android.view.KeyEvent
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -108,6 +108,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.exp
 
 // Light Phone III hardware wheel key codes (matching LightDeviceKeys in LightOS)
 internal const val LIGHT_KEYCODE_ROTARY_TURN_UP = 317
@@ -159,6 +160,113 @@ internal class WheelPageClickTracker(
 
     fun reset() {
         pendingFirstClickAtMs = null
+    }
+}
+
+/**
+ * Mutable callback holder updated directly on each composition so hardware wheel clicks
+ * always invoke the latest paginated state (avoiding Kotlin local function-reference equality
+ * pitfalls with `rememberUpdatedState(::localFun)`).
+ */
+internal class WheelPageCallbacks {
+    var goNext: () -> Unit = {}
+    var goPrev: () -> Unit = {}
+}
+
+/**
+ * Critically-damped, frame-synced smooth scroll engine for the Light Phone III brightness wheel.
+ * Accumulates rotary ticks into a bounded target offset and eases smoothly every frame with zero
+ * animation-restart stutter and instant direction reversal.
+ */
+internal class SmoothWheelScrollEngine(
+    private val smoothingRate: Float = 16f,
+    private val settleEpsilonPx: Float = 0.75f,
+) {
+    var currentPx: Float = 0f
+        private set
+    var targetPx: Float = 0f
+        private set
+    private var lastPulseAtMs: Long = 0L
+    private var lastDirection: Int = 0
+
+    val isSettled: Boolean
+        get() = abs(targetPx - currentPx) < settleEpsilonPx
+
+    fun onPulse(
+        direction: Int,
+        nowMs: Long,
+        actualScrollPx: Float,
+        maxScrollPx: Float,
+        baseStepPx: Float,
+        isGliding: Boolean,
+        maxLookaheadPx: Float = baseStepPx * 18f,
+    ): Boolean {
+        if (direction == 0 || maxScrollPx <= 0f || baseStepPx <= 0f) return false
+        val clampedActual = actualScrollPx.coerceIn(0f, maxScrollPx)
+        if (!isGliding) {
+            currentPx = clampedActual
+            targetPx = clampedActual
+        } else {
+            targetPx = targetPx.coerceIn(0f, maxScrollPx)
+            currentPx = currentPx.coerceIn(0f, maxScrollPx)
+        }
+
+        val pendingDelta = targetPx - currentPx
+        val reversed = (direction > 0 && pendingDelta < -settleEpsilonPx) ||
+            (direction < 0 && pendingDelta > settleEpsilonPx)
+        if (reversed) {
+            targetPx = currentPx
+        }
+
+        val dtMs = if (lastPulseAtMs > 0L && lastDirection == direction && !reversed) {
+            (nowMs - lastPulseAtMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        val speedMultiplier = when {
+            dtMs < 45L -> 1.6f
+            dtMs < 100L -> 1.3f
+            else -> 1.0f
+        }
+        val step = baseStepPx * speedMultiplier
+        val rawTarget = targetPx + if (direction > 0) step else -step
+        val lookaheadMin = (currentPx - maxLookaheadPx).coerceAtLeast(0f)
+        val lookaheadMax = (currentPx + maxLookaheadPx).coerceAtMost(maxScrollPx)
+        targetPx = rawTarget.coerceIn(lookaheadMin, lookaheadMax)
+
+        lastPulseAtMs = nowMs
+        lastDirection = direction
+        return !isSettled
+    }
+
+    fun stepFrame(dtSec: Float, maxScrollPx: Float): Float {
+        val clampedMax = maxScrollPx.coerceAtLeast(0f)
+        targetPx = targetPx.coerceIn(0f, clampedMax)
+        currentPx = currentPx.coerceIn(0f, clampedMax)
+        val remaining = targetPx - currentPx
+        if (abs(remaining) < settleEpsilonPx) {
+            currentPx = targetPx
+            return remaining
+        }
+        val safeDt = dtSec.coerceIn(0.001f, 0.05f)
+        val alpha = (1f - exp(-smoothingRate * safeDt)).coerceIn(0.05f, 1f)
+        val next = (currentPx + remaining * alpha).coerceIn(0f, clampedMax)
+        val delta = next - currentPx
+        currentPx = next
+        return delta
+    }
+
+    fun syncTo(actualScrollPx: Float) {
+        currentPx = actualScrollPx
+        targetPx = actualScrollPx
+        lastDirection = 0
+    }
+
+    fun reset() {
+        currentPx = 0f
+        targetPx = 0f
+        lastPulseAtMs = 0L
+        lastDirection = 0
     }
 }
 
@@ -891,10 +999,10 @@ class ReaderScreen(
 
     private val vibrator = sealedActivity.vibrator
     private val isForegroundFlow = MutableStateFlow(true)
-    private val wheelActions = MutableSharedFlow<WheelReaderAction>(extraBufferCapacity = 32)
+    private val wheelActions = MutableSharedFlow<WheelReaderAction>(extraBufferCapacity = 64)
 
     @Volatile
-    private var wheelControlsActive: Boolean = true
+    private var wheelControlsActive: Boolean = false
 
     @Volatile
     private var wheelPagedMode: Boolean = false
@@ -931,7 +1039,7 @@ class ReaderScreen(
         )
         if (action == WheelReaderAction.NONE) return super.onKeyMultiple(keyCode, repeatCount, event)
         if (action == WheelReaderAction.SCROLL_UP || action == WheelReaderAction.SCROLL_DOWN) {
-            val steps = repeatCount.coerceIn(1, 6)
+            val steps = repeatCount.coerceIn(1, 4)
             repeat(steps) { wheelActions.tryEmit(action) }
         }
         return true
@@ -1278,20 +1386,26 @@ class ReaderScreen(
             }
         }
 
-        val wheelScrollStepPx = with(density) { 88.dp.toPx() }
-        val latestGoNext by rememberUpdatedState(::goNextPageOrChapter)
-        val latestGoPrev by rememberUpdatedState(::goPrevPageOrChapter)
+        val wheelScrollStepPx = with(density) { 34.dp.toPx() }
+        val wheelPageCallbacks = remember { WheelPageCallbacks() }
+        wheelPageCallbacks.goNext = { goNextPageOrChapter() }
+        wheelPageCallbacks.goPrev = { goPrevPageOrChapter() }
         val latestPageMode by rememberUpdatedState(pageMode)
         val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
         val wheelClickTracker = remember { WheelPageClickTracker() }
+        val smoothWheelScroller = remember { SmoothWheelScrollEngine() }
         var pendingSingleWheelClickJob by remember { mutableStateOf<Job?>(null) }
+        var smoothScrollJob by remember { mutableStateOf<Job?>(null) }
 
-        LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled) {
+        LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled, chapter?.id) {
             if (pageMode != ReaderPageMode.PAGED || activeSheetMusic || !wheelControlsEnabled) {
                 pendingSingleWheelClickJob?.cancel()
                 pendingSingleWheelClickJob = null
                 wheelClickTracker.reset()
             }
+            smoothScrollJob?.cancel()
+            smoothScrollJob = null
+            smoothWheelScroller.reset()
         }
 
         LaunchedEffect(Unit) {
@@ -1309,8 +1423,7 @@ class ReaderScreen(
                                         latestPageMode == ReaderPageMode.PAGED &&
                                         !latestActiveSheetMusic
                                     ) {
-                                        runCatching { vibrator.click() }
-                                        latestGoNext()
+                                        wheelPageCallbacks.goNext()
                                     }
                                 }
                             }
@@ -1318,19 +1431,54 @@ class ReaderScreen(
                                 pendingSingleWheelClickJob?.cancel()
                                 pendingSingleWheelClickJob = null
                                 if (latestPageMode == ReaderPageMode.PAGED && !latestActiveSheetMusic) {
-                                    runCatching { vibrator.click() }
-                                    latestGoPrev()
+                                    wheelPageCallbacks.goPrev()
                                 }
                             }
                         }
                     }
-                    WheelReaderAction.SCROLL_UP -> {
-                        val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
-                        target.scrollBy(-wheelScrollStepPx)
-                    }
+                    WheelReaderAction.SCROLL_UP,
                     WheelReaderAction.SCROLL_DOWN -> {
+                        val direction = if (action == WheelReaderAction.SCROLL_DOWN) 1 else -1
                         val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
-                        target.scrollBy(wheelScrollStepPx)
+                        val needsGlide = smoothWheelScroller.onPulse(
+                            direction = direction,
+                            nowMs = android.os.SystemClock.uptimeMillis(),
+                            actualScrollPx = target.value.toFloat(),
+                            maxScrollPx = target.maxValue.toFloat(),
+                            baseStepPx = wheelScrollStepPx,
+                            isGliding = smoothScrollJob?.isActive == true,
+                        )
+                        if (needsGlide && smoothScrollJob?.isActive != true) {
+                            smoothScrollJob = wheelScope.launch {
+                                target.scroll(MutatePriority.Default) {
+                                    var lastFrameNanos = 0L
+                                    while (true) {
+                                        val frameNanos = withFrameNanos { it }
+                                        val dtSec = if (lastFrameNanos == 0L) {
+                                            1f / 60f
+                                        } else {
+                                            ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                                                .coerceIn(0.001f, 0.05f)
+                                        }
+                                        lastFrameNanos = frameNanos
+                                        val step = smoothWheelScroller.stepFrame(
+                                            dtSec = dtSec,
+                                            maxScrollPx = target.maxValue.toFloat(),
+                                        )
+                                        if (abs(step) > 0.01f) {
+                                            val atTop = step < 0f && target.value <= 0
+                                            val atBottom = step > 0f && target.value >= target.maxValue
+                                            if (atTop || atBottom) {
+                                                smoothWheelScroller.syncTo(target.value.toFloat())
+                                                break
+                                            }
+                                            scrollBy(step)
+                                        }
+                                        if (smoothWheelScroller.isSettled) break
+                                    }
+                                }
+                            }
+                        }
                     }
                     WheelReaderAction.NONE -> Unit
                 }
