@@ -466,7 +466,7 @@ class SettingsScreen(
                                 )
                                 LightText(
                                     text = if (wheelControlsEnabled) {
-                                        "Pages: click wheel for next page. Scroll & Sheet Music: turn wheel to scroll."
+                                        "Pages: click = next page, double-click = previous page. Scroll & Sheet Music: turn wheel to scroll."
                                     } else {
                                         "Off — wheel stays set to LightOS brightness & flashlight."
                                     },

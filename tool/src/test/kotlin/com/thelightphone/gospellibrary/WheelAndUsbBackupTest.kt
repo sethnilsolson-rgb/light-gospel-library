@@ -6,6 +6,8 @@ import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_BUTTON_PRESS
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_DOWN
 import com.thelightphone.gospellibrary.ui.LIGHT_KEYCODE_ROTARY_TURN_UP
+import com.thelightphone.gospellibrary.ui.WheelClickDecision
+import com.thelightphone.gospellibrary.ui.WheelPageClickTracker
 import com.thelightphone.gospellibrary.ui.WheelReaderAction
 import com.thelightphone.gospellibrary.ui.resolveWheelReaderAction
 import com.thelightphone.toolmanager.ClientLeafNode
@@ -109,6 +111,30 @@ class WheelAndUsbBackupTest {
                 isOverlayBlocked = true,
             ),
         )
+    }
+
+    @Test
+    fun wheelClickTrackerSingleAdvancesAndDoubleClickGoesBack() {
+        val tracker = WheelPageClickTracker(doubleClickWindowMs = 320L)
+
+        // Single click commits forward page turn
+        assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(1_000L))
+        assertTrue(tracker.onSingleClickCommitted(1_000L))
+
+        // Rapid double click cancels pending forward turn and triggers previous page
+        assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(2_000L))
+        assertEquals(WheelClickDecision.TRIGGER_PREV_PAGE, tracker.onPress(2_180L))
+        assertEquals(false, tracker.onSingleClickCommitted(2_000L))
+
+        // Immediate second double-click goes back another page
+        assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(2_400L))
+        assertEquals(WheelClickDecision.TRIGGER_PREV_PAGE, tracker.onPress(2_620L))
+
+        // Slow clicks beyond window advance page by page
+        assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(4_000L))
+        assertEquals(WheelClickDecision.SCHEDULE_NEXT_PAGE, tracker.onPress(4_500L))
+        assertEquals(false, tracker.onSingleClickCommitted(4_000L))
+        assertTrue(tracker.onSingleClickCommitted(4_500L))
     }
 
     @Test

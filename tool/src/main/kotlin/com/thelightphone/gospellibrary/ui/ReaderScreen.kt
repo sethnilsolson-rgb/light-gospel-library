@@ -113,6 +113,7 @@ import kotlin.math.abs
 internal const val LIGHT_KEYCODE_ROTARY_TURN_UP = 317
 internal const val LIGHT_KEYCODE_ROTARY_TURN_DOWN = 318
 internal const val LIGHT_KEYCODE_ROTARY_BUTTON_PRESS = 319
+internal const val WHEEL_DOUBLE_CLICK_WINDOW_MS = 320L
 
 internal enum class WheelReaderAction {
     NONE,
@@ -121,10 +122,51 @@ internal enum class WheelReaderAction {
     SCROLL_DOWN,
 }
 
+internal enum class WheelClickDecision {
+    SCHEDULE_NEXT_PAGE,
+    TRIGGER_PREV_PAGE,
+}
+
+/**
+ * Classifies rapid Light Phone III wheel button clicks in Pages mode:
+ * - First click schedules a forward page turn after [WHEEL_DOUBLE_CLICK_WINDOW_MS].
+ * - A second click within [WHEEL_DOUBLE_CLICK_WINDOW_MS] cancels the pending forward turn
+ *   and immediately turns back to the previous page.
+ */
+internal class WheelPageClickTracker(
+    private val doubleClickWindowMs: Long = WHEEL_DOUBLE_CLICK_WINDOW_MS,
+) {
+    private var pendingFirstClickAtMs: Long? = null
+
+    fun onPress(nowMs: Long): WheelClickDecision {
+        val first = pendingFirstClickAtMs
+        return if (first != null && (nowMs - first) in 0L..doubleClickWindowMs) {
+            pendingFirstClickAtMs = null
+            WheelClickDecision.TRIGGER_PREV_PAGE
+        } else {
+            pendingFirstClickAtMs = nowMs
+            WheelClickDecision.SCHEDULE_NEXT_PAGE
+        }
+    }
+
+    fun onSingleClickCommitted(scheduledAtMs: Long): Boolean {
+        if (pendingFirstClickAtMs == scheduledAtMs) {
+            pendingFirstClickAtMs = null
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        pendingFirstClickAtMs = null
+    }
+}
+
 /**
  * Pure routing for Light Phone III's side brightness wheel:
- * - In Pages mode (non-sheet-music): clicking the wheel in (`RotaryButtonPress`, 319) advances to
- *   the next page/chapter; turning the wheel stays free for screen brightness.
+ * - In Pages mode (non-sheet-music): single-clicking the wheel (`RotaryButtonPress`, 319) advances
+ *   to the next page/chapter and double-clicking goes back to the previous page/chapter; turning
+ *   the wheel stays free for screen brightness.
  * - In Scroll mode (or Sheet Music reflow/scroll): turning the wheel (`RotaryTurnUp` 317 /
  *   `RotaryTurnDown` 318) smoothly scrolls up/down; clicking the wheel stays free for flashlight.
  */
@@ -1238,13 +1280,49 @@ class ReaderScreen(
 
         val wheelScrollStepPx = with(density) { 88.dp.toPx() }
         val latestGoNext by rememberUpdatedState(::goNextPageOrChapter)
+        val latestGoPrev by rememberUpdatedState(::goPrevPageOrChapter)
+        val latestPageMode by rememberUpdatedState(pageMode)
         val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
+        val wheelClickTracker = remember { WheelPageClickTracker() }
+        var pendingSingleWheelClickJob by remember { mutableStateOf<Job?>(null) }
+
+        LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled) {
+            if (pageMode != ReaderPageMode.PAGED || activeSheetMusic || !wheelControlsEnabled) {
+                pendingSingleWheelClickJob?.cancel()
+                pendingSingleWheelClickJob = null
+                wheelClickTracker.reset()
+            }
+        }
+
         LaunchedEffect(Unit) {
+            val wheelScope = this
             wheelActions.collect { action ->
                 when (action) {
                     WheelReaderAction.NEXT_PAGE -> {
-                        runCatching { vibrator.click() }
-                        latestGoNext()
+                        val nowMs = android.os.SystemClock.uptimeMillis()
+                        when (wheelClickTracker.onPress(nowMs)) {
+                            WheelClickDecision.SCHEDULE_NEXT_PAGE -> {
+                                pendingSingleWheelClickJob?.cancel()
+                                pendingSingleWheelClickJob = wheelScope.launch {
+                                    delay(WHEEL_DOUBLE_CLICK_WINDOW_MS)
+                                    if (wheelClickTracker.onSingleClickCommitted(nowMs) &&
+                                        latestPageMode == ReaderPageMode.PAGED &&
+                                        !latestActiveSheetMusic
+                                    ) {
+                                        runCatching { vibrator.click() }
+                                        latestGoNext()
+                                    }
+                                }
+                            }
+                            WheelClickDecision.TRIGGER_PREV_PAGE -> {
+                                pendingSingleWheelClickJob?.cancel()
+                                pendingSingleWheelClickJob = null
+                                if (latestPageMode == ReaderPageMode.PAGED && !latestActiveSheetMusic) {
+                                    runCatching { vibrator.click() }
+                                    latestGoPrev()
+                                }
+                            }
+                        }
                     }
                     WheelReaderAction.SCROLL_UP -> {
                         val target = if (latestActiveSheetMusic) sheetScrollState else scrollState
