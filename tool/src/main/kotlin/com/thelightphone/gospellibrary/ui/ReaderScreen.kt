@@ -272,11 +272,12 @@ internal class SmoothWheelScrollEngine(
 
 /**
  * Pure routing for Light Phone III's side brightness wheel:
- * - In Pages mode (non-sheet-music): single-clicking the wheel (`RotaryButtonPress`, 319) advances
- *   to the next page/chapter and double-clicking goes back to the previous page/chapter; turning
- *   the wheel stays free for screen brightness.
+ * - Single-clicking the wheel (`RotaryButtonPress`, 319) advances to the next page/chapter and
+ *   double-clicking goes back to the previous page/chapter in BOTH Pages mode and Scroll/Sheet
+ *   Music mode (with no haptic feedback).
  * - In Scroll mode (or Sheet Music reflow/scroll): turning the wheel (`RotaryTurnUp` 317 /
- *   `RotaryTurnDown` 318) smoothly scrolls up/down; clicking the wheel stays free for flashlight.
+ *   `RotaryTurnDown` 318) smoothly scrolls up/down.
+ * - In Pages mode (non-sheet-music): turning the wheel stays free for screen brightness.
  */
 internal fun resolveWheelReaderAction(
     keyCode: Int,
@@ -286,18 +287,18 @@ internal fun resolveWheelReaderAction(
     isOverlayBlocked: Boolean,
 ): WheelReaderAction {
     if (!wheelControlsEnabled || isOverlayBlocked) return WheelReaderAction.NONE
-    val usePageClick = isPagedMode && !isSheetMusic
-    return if (usePageClick) {
-        when (keyCode) {
-            LIGHT_KEYCODE_ROTARY_BUTTON_PRESS -> WheelReaderAction.NEXT_PAGE
-            else -> WheelReaderAction.NONE
-        }
-    } else {
+    if (keyCode == LIGHT_KEYCODE_ROTARY_BUTTON_PRESS) {
+        return WheelReaderAction.NEXT_PAGE
+    }
+    val useScrollTurns = !isPagedMode || isSheetMusic
+    return if (useScrollTurns) {
         when (keyCode) {
             LIGHT_KEYCODE_ROTARY_TURN_UP -> WheelReaderAction.SCROLL_UP
             LIGHT_KEYCODE_ROTARY_TURN_DOWN -> WheelReaderAction.SCROLL_DOWN
             else -> WheelReaderAction.NONE
         }
+    } else {
+        WheelReaderAction.NONE
     }
 }
 
@@ -1002,7 +1003,7 @@ class ReaderScreen(
     private val wheelActions = MutableSharedFlow<WheelReaderAction>(extraBufferCapacity = 64)
 
     @Volatile
-    private var wheelControlsActive: Boolean = false
+    private var wheelControlsActive: Boolean = true
 
     @Volatile
     private var wheelPagedMode: Boolean = false
@@ -1388,9 +1389,21 @@ class ReaderScreen(
 
         val wheelScrollStepPx = with(density) { 34.dp.toPx() }
         val wheelPageCallbacks = remember { WheelPageCallbacks() }
-        wheelPageCallbacks.goNext = { goNextPageOrChapter() }
-        wheelPageCallbacks.goPrev = { goPrevPageOrChapter() }
-        val latestPageMode by rememberUpdatedState(pageMode)
+        wheelPageCallbacks.goNext = {
+            if (activeSheetMusic) {
+                chapter?.nextId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+            } else {
+                goNextPageOrChapter()
+            }
+        }
+        wheelPageCallbacks.goPrev = {
+            if (activeSheetMusic) {
+                chapter?.prevId?.let { viewModel.loadContent(it, explicitScrollPermille = 0) }
+            } else {
+                goPrevPageOrChapter()
+            }
+        }
+        val latestWheelControlsEnabled by rememberUpdatedState(wheelControlsEnabled)
         val latestActiveSheetMusic by rememberUpdatedState(activeSheetMusic)
         val wheelClickTracker = remember { WheelPageClickTracker() }
         val smoothWheelScroller = remember { SmoothWheelScrollEngine() }
@@ -1398,11 +1411,9 @@ class ReaderScreen(
         var smoothScrollJob by remember { mutableStateOf<Job?>(null) }
 
         LaunchedEffect(pageMode, activeSheetMusic, wheelControlsEnabled, chapter?.id) {
-            if (pageMode != ReaderPageMode.PAGED || activeSheetMusic || !wheelControlsEnabled) {
-                pendingSingleWheelClickJob?.cancel()
-                pendingSingleWheelClickJob = null
-                wheelClickTracker.reset()
-            }
+            pendingSingleWheelClickJob?.cancel()
+            pendingSingleWheelClickJob = null
+            wheelClickTracker.reset()
             smoothScrollJob?.cancel()
             smoothScrollJob = null
             smoothWheelScroller.reset()
@@ -1420,9 +1431,11 @@ class ReaderScreen(
                                 pendingSingleWheelClickJob = wheelScope.launch {
                                     delay(WHEEL_DOUBLE_CLICK_WINDOW_MS)
                                     if (wheelClickTracker.onSingleClickCommitted(nowMs) &&
-                                        latestPageMode == ReaderPageMode.PAGED &&
-                                        !latestActiveSheetMusic
+                                        latestWheelControlsEnabled
                                     ) {
+                                        smoothScrollJob?.cancel()
+                                        smoothScrollJob = null
+                                        smoothWheelScroller.reset()
                                         wheelPageCallbacks.goNext()
                                     }
                                 }
@@ -1430,7 +1443,10 @@ class ReaderScreen(
                             WheelClickDecision.TRIGGER_PREV_PAGE -> {
                                 pendingSingleWheelClickJob?.cancel()
                                 pendingSingleWheelClickJob = null
-                                if (latestPageMode == ReaderPageMode.PAGED && !latestActiveSheetMusic) {
+                                if (latestWheelControlsEnabled) {
+                                    smoothScrollJob?.cancel()
+                                    smoothScrollJob = null
+                                    smoothWheelScroller.reset()
                                     wheelPageCallbacks.goPrev()
                                 }
                             }
@@ -2304,64 +2320,91 @@ class ReaderScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
+
+                        @Composable
+                        fun HudChip(
+                            label: String,
+                            active: Boolean = false,
+                            modifier: Modifier = Modifier,
+                            onClick: () -> Unit,
+                        ) {
+                            Box(
+                                modifier = modifier
+                                    .background(if (active) hudFg else hudBg, RoundedCornerShape(4.dp))
+                                    .border(1.dp, hudFg.copy(alpha = if (active) 1f else 0.55f), RoundedCornerShape(4.dp))
+                                    .lightClickable(onClick = onClick)
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LightText(
+                                    text = label,
+                                    variant = LightTextVariant.Detail,
+                                    color = if (active) hudBg else hudFg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            @Composable
-                            fun HudChip(
-                                label: String,
-                                active: Boolean = false,
-                                onClick: () -> Unit,
+                            HudChip(
+                                label = if (isBookmarked) "★ Bookmarked" else "☆ Bookmark",
+                                active = isBookmarked,
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .background(if (active) hudFg else hudBg, RoundedCornerShape(4.dp))
-                                        .border(1.dp, hudFg.copy(alpha = if (active) 1f else 0.55f), RoundedCornerShape(4.dp))
-                                        .lightClickable(onClick = onClick)
-                                        .padding(vertical = 5.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    LightText(
-                                        text = label,
-                                        variant = LightTextVariant.Detail,
-                                        color = if (active) hudBg else hudFg,
-                                        maxLines = 1,
-                                    )
-                                }
+                                toggleCurrentBookmark()
                             }
-
                             if (activeSheetMusic) {
-                                HudChip(label = "Lyrics") { viewModel.toggleSheetMusicMode() }
-                                HudChip(label = if (sheetMusicPaperMode) "Dark" else "Paper") {
-                                    viewModel.toggleSheetMusicPaperMode()
-                                }
+                                HudChip(
+                                    label = "Lyrics",
+                                    modifier = Modifier.weight(1f),
+                                ) { viewModel.toggleSheetMusicMode() }
                             } else {
                                 HudChip(
                                     label = pageMode.chipLabel,
                                     active = pageMode == ReaderPageMode.PAGED,
+                                    modifier = Modifier.weight(1f),
                                 ) {
                                     viewModel.togglePageMode(readCurrentPermille())
                                 }
-                                HudChip(label = fontSize.displayLabel) {
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (activeSheetMusic) {
+                                HudChip(
+                                    label = if (sheetMusicPaperMode) "Dark" else "Paper",
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    viewModel.toggleSheetMusicPaperMode()
+                                }
+                            } else {
+                                HudChip(
+                                    label = "Font ${fontSize.displayLabel}",
+                                    modifier = Modifier.weight(1f),
+                                ) {
                                     viewModel.cycleFontSize(readCurrentPermille())
                                 }
                             }
                             HudChip(
-                                label = if (wheelControlsEnabled) "Wheel" else "Whl Off",
+                                label = if (wheelControlsEnabled) "Wheel On" else "Wheel Off",
                                 active = wheelControlsEnabled,
+                                modifier = Modifier.weight(1f),
                             ) {
                                 viewModel.toggleWheelControls()
                             }
                             HudChip(
-                                label = if (isBookmarked) "★" else "☆",
-                                active = isBookmarked,
+                                label = "Settings",
+                                modifier = Modifier.weight(1f),
                             ) {
-                                toggleCurrentBookmark()
-                            }
-                            HudChip(label = "Set") {
                                 showFullScreenHud = false
                                 navigateTo(screenFactory = { act -> SettingsScreen(act) })
                             }

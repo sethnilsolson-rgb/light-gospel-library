@@ -58,7 +58,7 @@ class WheelAndUsbBackupTest {
     }
 
     @Test
-    fun wheelTurnScrollsInScrollAndSheetMusicModesWhileClickStaysFreeForFlashlight() {
+    fun wheelTurnScrollsAndClickAdvancesChapterInScrollAndSheetMusicModes() {
         assertEquals(
             WheelReaderAction.SCROLL_UP,
             resolveWheelReaderAction(
@@ -80,12 +80,22 @@ class WheelAndUsbBackupTest {
             ),
         )
         assertEquals(
-            WheelReaderAction.NONE,
+            WheelReaderAction.NEXT_PAGE,
             resolveWheelReaderAction(
                 keyCode = LIGHT_KEYCODE_ROTARY_BUTTON_PRESS,
                 wheelControlsEnabled = true,
                 isPagedMode = false,
                 isSheetMusic = false,
+                isOverlayBlocked = false,
+            ),
+        )
+        assertEquals(
+            WheelReaderAction.NEXT_PAGE,
+            resolveWheelReaderAction(
+                keyCode = LIGHT_KEYCODE_ROTARY_BUTTON_PRESS,
+                wheelControlsEnabled = true,
+                isPagedMode = false,
+                isSheetMusic = true,
                 isOverlayBlocked = false,
             ),
         )

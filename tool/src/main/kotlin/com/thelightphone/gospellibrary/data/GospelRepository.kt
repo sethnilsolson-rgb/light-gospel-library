@@ -85,7 +85,7 @@ class GospelRepository(
     private val _fontSize = MutableStateFlow(ReaderFontSize.REGULAR)
     val fontSize: StateFlow<ReaderFontSize> = _fontSize.asStateFlow()
 
-    private val _wheelControlsEnabled = MutableStateFlow(false)
+    private val _wheelControlsEnabled = MutableStateFlow(true)
     val wheelControlsEnabled: StateFlow<Boolean> = _wheelControlsEnabled.asStateFlow()
 
     private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
@@ -165,8 +165,8 @@ class GospelRepository(
                                         BibleTranslation.KJV
                                     }
                             }
-                            "wheelControlsOptIn" -> if (!userModifiedWheelControls.get()) {
-                                _wheelControlsEnabled.value = value.trim().lowercase() == "true"
+                            "wheelControlsEnabled" -> if (!userModifiedWheelControls.get()) {
+                                _wheelControlsEnabled.value = value.trim().lowercase() != "false"
                             }
                         }
                     }
@@ -194,7 +194,7 @@ class GospelRepository(
                         append("homeShortcut1=").append(shortcut1.serialize()).append('\n')
                         append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
                         append("bibleTranslation=").append(bibleTranslation.id).append('\n')
-                        append("wheelControlsOptIn=").append(wheelControls).append('\n')
+                        append("wheelControlsEnabled=").append(wheelControls).append('\n')
                     },
                     Charsets.UTF_8,
                 )
