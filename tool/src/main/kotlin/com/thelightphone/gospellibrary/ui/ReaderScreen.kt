@@ -530,6 +530,7 @@ class ReaderViewModel(
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
     val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
     val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
+    val bookmarkOnLeft: StateFlow<Boolean> = repository.bookmarkOnLeft
 
     fun cycleWheelSensitivity() = repository.cycleWheelSensitivity()
     fun toggleWheelSpinAcceleration() = repository.toggleWheelSpinAcceleration()
@@ -1312,6 +1313,7 @@ class ReaderScreen(
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
         val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
+        val bookmarkOnLeft by viewModel.bookmarkOnLeft.collectAsState()
         val isFullScreen by viewModel.isFullScreen.collectAsState()
         var showWheelMode by remember { mutableStateOf(false) }
         var wheelMenuIndex by remember { mutableIntStateOf(0) }
@@ -2055,38 +2057,19 @@ class ReaderScreen(
                             thickness = 1.dp,
                         )
                     } else if (!isFullScreen) {
-                        // Top Bar with optional Bible Translation Toggle (left) and Language Toggle (right) beside the chapter title
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 0.5f.gridUnitsAsDp())
+                        // Top Bar with Left/Right Bookmark placement & optional Bible Translation / Language badges
+                        GospelReaderTopBar(
+                            bookmarkPainter = bookmarkPainter,
+                            isBookmarked = isBookmarked,
+                            onToggleBookmark = toggleCurrentBookmark,
+                            onLeftAction = { goBack() },
+                            isForeground = isForeground,
+                            bookmarkOnLeft = bookmarkOnLeft,
+                            modifier = Modifier.padding(bottom = 0.5f.gridUnitsAsDp()),
                         ) {
-                            BatteryTopBar(
-                                leftButton = LightBarButton.LightIcon(
-                                    icon = LightIcons.BACK,
-                                    onClick = { goBack() }
-                                ),
-                                center = if (showCustomTitleRow) {
-                                    null
-                                } else {
-                                    LightTopBarCenter.Text(text = chapter?.title ?: "Reader")
-                                },
-                                rightButton = LightBarButton.Icon(
-                                    painter = bookmarkPainter,
-                                    contentDescription = if (isBookmarked) "Bookmarked" else "Bookmark",
-                                    onClick = toggleCurrentBookmark,
-                                ),
-                                isForeground = isForeground,
-                                centerTitleForMeasure = chapter?.title ?: "Reader",
-                                centerExtraWidthDp = (if (showBibleTranslationToggle) 54.dp else 0.dp) +
-                                    (if (showLanguageToggle) 44.dp else 0.dp),
-                            )
-
                             if (showCustomTitleRow) {
                                 Row(
-                                    modifier = Modifier
-                                        .align(Alignment.Center)
-                                        .padding(horizontal = 4.2f.gridUnitsAsDp()),
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center,
                                 ) {
@@ -2140,6 +2123,13 @@ class ReaderScreen(
                                         }
                                     }
                                 }
+                            } else {
+                                LightText(
+                                    text = chapter?.title ?: "Reader",
+                                    variant = LightTextVariant.Fine,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
 
@@ -2680,13 +2670,10 @@ class ReaderScreen(
                             "P. ${currentPageIdx + 1}/${pages.size} • $progressPct%"
                         else -> "$progressPct% read"
                     }
-                    val batteryText = hudBattery?.let { b ->
-                        if (b.isCharging) "${b.percent}%+" else "${b.percent}%"
-                    }
                     val hudBg = LightThemeTokens.colors.background
                     val hudFg = LightThemeTokens.colors.content
 
-                    // Floating Top Bar — exact same LightTopBar layout & top-right bookmark ribbon as normal mode
+                    // Floating Top Bar — respects Left/Right bookmark setting & keeps title cleanly bounded
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -2694,24 +2681,37 @@ class ReaderScreen(
                             .background(hudBg.copy(alpha = 0.97f))
                             .pointerInput(Unit) { detectTapGestures {} },
                     ) {
-                        LightTopBar(
-                            leftButton = LightBarButton.Text(
-                                text = "Exit Full",
-                                onClick = {
-                                    showFullScreenHud = false
-                                    viewModel.toggleFullScreen()
-                                },
-                            ),
-                            center = LightTopBarCenter.TwoLineDetail(
-                                line1 = chapter?.title ?: "Reader",
-                                line2 = if (batteryText != null) "$progressText • $batteryText" else progressText,
-                            ),
-                            rightButton = LightBarButton.Icon(
-                                painter = bookmarkPainter,
-                                contentDescription = if (isBookmarked) "Bookmarked" else "Bookmark",
-                                onClick = toggleCurrentBookmark,
-                            ),
-                        )
+                        GospelReaderTopBar(
+                            leftActionText = "Exit",
+                            onLeftAction = {
+                                showFullScreenHud = false
+                                viewModel.toggleFullScreen()
+                            },
+                            bookmarkPainter = bookmarkPainter,
+                            isBookmarked = isBookmarked,
+                            onToggleBookmark = toggleCurrentBookmark,
+                            isForeground = isForeground,
+                            bookmarkOnLeft = bookmarkOnLeft,
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                LightText(
+                                    text = chapter?.title ?: "Reader",
+                                    variant = LightTextVariant.Detail,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                LightText(
+                                    text = progressText,
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         HorizontalDivider(
                             color = hudFg.copy(alpha = 0.28f),
                             thickness = 1.dp,

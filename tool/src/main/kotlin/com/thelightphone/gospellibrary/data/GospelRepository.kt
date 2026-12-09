@@ -81,6 +81,7 @@ class GospelRepository(
     private val userModifiedWheelControls = AtomicBoolean(false)
     private val userModifiedWheelSensitivity = AtomicBoolean(false)
     private val userModifiedWheelAcceleration = AtomicBoolean(false)
+    private val userModifiedBookmarkOnLeft = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
@@ -96,6 +97,9 @@ class GospelRepository(
 
     private val _wheelSpinAcceleration = MutableStateFlow(true)
     val wheelSpinAcceleration: StateFlow<Boolean> = _wheelSpinAcceleration.asStateFlow()
+
+    private val _bookmarkOnLeft = MutableStateFlow(true)
+    val bookmarkOnLeft: StateFlow<Boolean> = _bookmarkOnLeft.asStateFlow()
 
     private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
     val homeShortcut1: StateFlow<HomeShortcut> = _homeShortcut1.asStateFlow()
@@ -183,6 +187,9 @@ class GospelRepository(
                             "wheelSpinAcceleration" -> if (!userModifiedWheelAcceleration.get()) {
                                 _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
                             }
+                            "bookmarkOnLeft" -> if (!userModifiedBookmarkOnLeft.get()) {
+                                _bookmarkOnLeft.value = value.trim().lowercase() != "false"
+                            }
                         }
                     }
                 }
@@ -199,6 +206,7 @@ class GospelRepository(
         wheelControls: Boolean,
         wheelSens: WheelSensitivity,
         wheelAccel: Boolean,
+        bookmarkLeft: Boolean,
     ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
@@ -214,6 +222,7 @@ class GospelRepository(
                         append("wheelControlsEnabled=").append(wheelControls).append('\n')
                         append("wheelSensitivity=").append(wheelSens.name).append('\n')
                         append("wheelSpinAcceleration=").append(wheelAccel).append('\n')
+                        append("bookmarkOnLeft=").append(bookmarkLeft).append('\n')
                     },
                     Charsets.UTF_8,
                 )
@@ -230,6 +239,7 @@ class GospelRepository(
         val wheelSnapshot = _wheelControlsEnabled.value
         val sensSnapshot = _wheelSensitivity.value
         val accelSnapshot = _wheelSpinAcceleration.value
+        val bookmarkLeftSnapshot = _bookmarkOnLeft.value
         ioScope.launch {
             saveReaderPrefsToDisk(
                 modeSnapshot,
@@ -240,8 +250,19 @@ class GospelRepository(
                 wheelSnapshot,
                 sensSnapshot,
                 accelSnapshot,
+                bookmarkLeftSnapshot,
             )
         }
+    }
+
+    fun setBookmarkOnLeft(onLeft: Boolean) {
+        userModifiedBookmarkOnLeft.set(true)
+        _bookmarkOnLeft.value = onLeft
+        persistCurrentPrefsAsync()
+    }
+
+    fun toggleBookmarkSide() {
+        setBookmarkOnLeft(!_bookmarkOnLeft.value)
     }
 
     fun setWheelControlsEnabled(enabled: Boolean) {
