@@ -16,6 +16,8 @@ import com.thelightphone.gospellibrary.model.ContentVerse
 import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
 import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.ParagraphModeFormatter
+import com.thelightphone.gospellibrary.model.StudySessionReducer
+import com.thelightphone.gospellibrary.model.StudySessionState
 import com.thelightphone.gospellibrary.model.WordAnchor
 import com.thelightphone.gospellibrary.model.WordNoteUtils
 import org.junit.Assert.assertEquals
@@ -371,5 +373,147 @@ class ParagraphAndDictionaryBackupTest {
         assertEquals(1, song1!!.size)
         assertNull(song1.first().number)
         assertTrue(song1.first().text.contains("not inspired writings", ignoreCase = true))
+    }
+
+    @Test
+    fun `study screens enforce strict cap of 5, prevent duplicates, and preserve exact scroll and translation`() {
+        var state = StudySessionState()
+        var seq = 1
+        fun nextId() = "s${seq++}"
+
+        // Initial open creates 1 screen
+        state = StudySessionReducer.openExternalOrSyncActive(
+            state = state,
+            contentId = "scripture/ot/gen/1",
+            title = "Genesis 1",
+            subtitle = "Old Testament",
+            scrollPermille = 0,
+            bibleTranslationId = BibleTranslation.JST.id,
+            nowMs = 100L,
+            newIdProvider = ::nextId,
+        )
+        assertEquals(1, state.screens.size)
+        assertEquals("s1", state.activeScreenId)
+
+        // Normal jump updates active screen in place (no orphan screen created!) and records trail
+        state = StudySessionReducer.openExternalOrSyncActive(
+            state = state,
+            contentId = "scripture/ot/ex/20",
+            title = "Exodus 20",
+            subtitle = "Old Testament",
+            scrollPermille = 0,
+            bibleTranslationId = BibleTranslation.KJV.id,
+            departingScrollPermille = 420,
+            departingTranslationId = BibleTranslation.JST.id,
+            nowMs = 200L,
+            newIdProvider = ::nextId,
+        )
+        assertEquals(1, state.screens.size)
+        assertEquals("scripture/ot/ex/20", state.activeScreen?.contentId)
+        assertEquals("scripture/ot/gen/1", state.previousTrailEntry?.contentId)
+        assertEquals(420, state.previousTrailEntry?.scrollPermille)
+        assertEquals(BibleTranslation.JST.id, state.previousTrailEntry?.bibleTranslationId)
+
+        // Ping-pong cross-reference trail: back -> Genesis 1 (420, JST), forward -> Exodus 20 (610, KJV)
+        val (afterBack, backDest) = StudySessionReducer.goBackInTrail(
+            state = state,
+            currentScrollPermille = 610,
+            currentTranslationId = BibleTranslation.KJV.id,
+            nowMs = 300L,
+        )
+        assertNotNull(backDest)
+        assertEquals("scripture/ot/gen/1", backDest!!.contentId)
+        assertEquals(420, backDest.scrollPermille)
+        assertEquals(BibleTranslation.JST.id, backDest.bibleTranslationId)
+        assertEquals("scripture/ot/ex/20", afterBack.nextTrailEntry?.contentId)
+
+        val (afterForward, fwdDest) = StudySessionReducer.goForwardInTrail(
+            state = afterBack,
+            currentScrollPermille = 450,
+            currentTranslationId = BibleTranslation.JST.id,
+            nowMs = 400L,
+        )
+        assertNotNull(fwdDest)
+        assertEquals("scripture/ot/ex/20", fwdDest!!.contentId)
+        assertEquals(610, fwdDest.scrollPermille)
+        state = afterForward
+
+        // Explicitly open 4 more screens -> hits strict cap of 5
+        val extras = listOf(
+            "scripture/bofm/1-ne/1" to "1 Nephi 1",
+            "scripture/bofm/2-ne/2" to "2 Nephi 2",
+            "scripture/nt/john/1" to "John 1",
+            "scripture/dc/sections/76" to "D&C 76",
+        )
+        for ((idx, pair) in extras.withIndex()) {
+            state = StudySessionReducer.openInNewScreen(
+                state = state,
+                contentId = pair.first,
+                title = pair.second,
+                subtitle = "Scriptures",
+                departingScrollPermille = 250 + idx * 50,
+                departingTranslationId = BibleTranslation.KJV.id,
+                nowMs = 500L + idx * 100L,
+                newIdProvider = ::nextId,
+            )
+        }
+        assertEquals(StudySessionReducer.MAX_STUDY_SCREENS, state.screens.size)
+        assertFalse(state.canAddScreen)
+
+        // Attempting to add a 6th screen never exceeds MAX_STUDY_SCREENS (5)
+        state = StudySessionReducer.openInNewScreen(
+            state = state,
+            contentId = "scripture/pgp/moses/1",
+            title = "Moses 1",
+            subtitle = "Pearl of Great Price",
+            nowMs = 950L,
+            newIdProvider = ::nextId,
+        )
+        assertEquals(StudySessionReducer.MAX_STUDY_SCREENS, state.screens.size)
+
+        // Deduplication: opening an already-open contentId activates it without duplicating
+        val existingJohnId = state.screens.first { it.contentId == "scripture/nt/john/1" }.id
+        state = StudySessionReducer.openInNewScreen(
+            state = state,
+            contentId = "scripture/nt/john/1",
+            title = "John 1",
+            subtitle = "New Testament",
+            nowMs = 1000L,
+            newIdProvider = ::nextId,
+        )
+        assertEquals(existingJohnId, state.activeScreenId)
+        assertEquals(5, state.screens.size)
+
+        // Switching screens snapshots departing scroll position accurately
+        val targetFirst = state.screens.first()
+        state = StudySessionReducer.switchToScreen(
+            state = state,
+            targetScreenId = targetFirst.id,
+            departingScrollPermille = 777,
+            departingTranslationId = BibleTranslation.JST.id,
+            nowMs = 1100L,
+        )
+        assertEquals(targetFirst.id, state.activeScreenId)
+        val savedJohn = state.screens.first { it.id == existingJohnId }
+        assertEquals(777, savedJohn.scrollPermille)
+        assertEquals(BibleTranslation.JST.id, savedJohn.bibleTranslationId)
+
+        // Persistence round-trip preserves screens, active ID, scroll positions, and back trail
+        val encoded = StudySessionReducer.encodeState(state)
+        val decoded = StudySessionReducer.decodeState(encoded)
+        assertEquals(state.screens.size, decoded.screens.size)
+        assertEquals(state.activeScreenId, decoded.activeScreenId)
+        assertEquals(777, decoded.screens.first { it.id == existingJohnId }.scrollPermille)
+        assertTrue(decoded.backTrail.isNotEmpty())
+
+        // Closing active screen cleanly activates the most recently used remaining screen
+        val closedActive = StudySessionReducer.closeScreen(state, state.activeScreenId!!)
+        assertEquals(4, closedActive.screens.size)
+        assertNotNull(closedActive.activeScreen)
+
+        // Close others leaves only the active screen
+        val onlyOne = StudySessionReducer.closeOtherScreens(closedActive)
+        assertEquals(1, onlyOne.screens.size)
+        assertTrue(onlyOne.canAddScreen)
     }
 }

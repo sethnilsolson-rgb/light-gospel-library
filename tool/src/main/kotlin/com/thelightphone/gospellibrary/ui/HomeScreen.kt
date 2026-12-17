@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,17 +15,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -38,6 +44,8 @@ import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.model.ComeFollowMeWeek
 import com.thelightphone.gospellibrary.model.HomeShortcut
 import com.thelightphone.gospellibrary.model.HomeShortcutKind
+import com.thelightphone.gospellibrary.model.HymnBook
+import com.thelightphone.gospellibrary.model.StudySessionState
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -78,6 +86,7 @@ class HomeScreenViewModel(
 
     val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
     val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
+    val studySession: StateFlow<StudySessionState> = repository.studySession
 
     private var lastReadJob: Job? = null
     private var bookmarkJob: Job? = null
@@ -256,8 +265,12 @@ class HomeScreen(
         val currentComeFollowMe by viewModel.currentComeFollowMe.collectAsState()
         val shortcut1 by viewModel.homeShortcut1.collectAsState()
         val shortcut2 by viewModel.homeShortcut2.collectAsState()
+        val studySession by viewModel.studySession.collectAsState()
         val wheelSensitivity by repository.wheelSensitivity.collectAsState()
         val haptic = LocalHapticFeedback.current
+        val homeScrollState = rememberScrollState()
+        val coroutineScope = rememberCoroutineScope()
+        val density = LocalDensity.current
 
         // Dedicated Wheel Mode (2x click wheel on Home -> persistent rotary Scripture & Library launcher)
         val wheelModeOn by WheelModeSession.active.collectAsState()
@@ -493,139 +506,237 @@ class HomeScreen(
                         modifier = Modifier.padding(bottom = 2.dp)
                     )
 
-                    // Single-screen, zero-scroll Home layout
-                    Column(
+                    // Hybrid Home: Pinned quick-launch above the fold + subtle peek/divider revealing full Library below
+                    BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth()
-                            .padding(horizontal = sidePad),
+                            .fillMaxWidth(),
                     ) {
-                        // 1. Continue Reading (compact, only when present)
-                        lastRead?.let { recent ->
-                            val pctSuffix = if (recent.scrollPermille > 15) {
-                                "${((recent.scrollPermille + 5) / 10).coerceIn(1, 100)}%"
-                            } else null
+                        val peekHeight = 40.dp
+                        val aboveFoldHeight = (maxHeight - peekHeight).coerceAtLeast(240.dp)
+                        val scrollToLibraryPx = with(density) { aboveFoldHeight.roundToPx() }
 
-                            HomeCompactRow(
-                                title = recent.title,
-                                topKicker = "CONTINUE",
-                                subtitle = null,
-                                trailing = pctSuffix,
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(homeScrollState)
+                                .padding(horizontal = sidePad),
+                        ) {
+                            // Top Screen (zero scroll needed for daily study & customizable shortcuts)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(aboveFoldHeight),
+                            ) {
+                                // 1. Continue Reading (only when present)
+                                lastRead?.let { recent ->
+                                    val openCount = studySession.screens.size
+                                    val pctPart = if (recent.scrollPermille > 15) {
+                                        "${((recent.scrollPermille + 5) / 10).coerceIn(1, 100)}%"
+                                    } else null
+                                    val trailingInfo = buildList {
+                                        if (openCount > 1) add("$openCount screens")
+                                        if (pctPart != null) add(pctPart)
+                                    }.joinToString(" · ").ifBlank { null }
+
+                                    HomeCompactRow(
+                                        title = recent.title,
+                                        topKicker = "CONTINUE",
+                                        subtitle = null,
+                                        trailing = trailingInfo,
+                                        onClick = {
+                                            navigateTo(screenFactory = { act ->
+                                                ReaderScreen(act, recent.contentId, recent.scrollPermille)
+                                            })
+                                        },
+                                        modifier = Modifier.weight(1.08f),
+                                    )
+                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                                }
+
+                                // 2. Bookmarks & Notes
+                                val notesSummary = buildList {
+                                    if (noteCount > 0) add("$noteCount ${if (noteCount == 1) "note" else "notes"}")
+                                    if (bookmarkCount > 0) add("$bookmarkCount saved")
+                                }.joinToString(" · ").ifBlank { null }
+
+                                HomeCompactRow(
+                                    title = "Bookmarks & Notes",
+                                    topKicker = null,
+                                    subtitle = null,
+                                    trailing = notesSummary,
+                                    onClick = {
+                                        navigateTo(screenFactory = { act ->
+                                            BookmarksScreen(act)
+                                        })
+                                    },
+                                    modifier = Modifier.weight(0.95f),
+                                )
+                                HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                                // 3. Come, Follow Me
+                                val cfmReading = currentComeFollowMe?.reading?.takeIf { it.isNotBlank() }
+                                    ?: "Weekly Study"
+                                HomeCompactRow(
+                                    title = "Come, Follow Me",
+                                    topKicker = null,
+                                    subtitle = cfmReading,
+                                    trailing = null,
+                                    onClick = {
+                                        navigateTo(screenFactory = { act ->
+                                            ComeFollowMeScreen(act)
+                                        })
+                                    },
+                                    modifier = Modifier.weight(1.1f),
+                                )
+
+                                // 4. Customizable Shortcut #1 (tap to open, long-press to customize)
+                                if (!shortcut1.isEmpty) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                                    HomeCompactRow(
+                                        title = shortcut1.title,
+                                        topKicker = null,
+                                        subtitle = shortcut1.subtitle,
+                                        trailing = null,
+                                        onClick = { openShortcut(shortcut1) },
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            navigateTo(screenFactory = { act ->
+                                                HomeShortcutPickerScreen(act, slot = 1)
+                                            })
+                                        },
+                                        modifier = Modifier.weight(
+                                            if (shortcut1.subtitle.isNullOrBlank()) 0.95f else 1.05f
+                                        ),
+                                    )
+                                }
+
+                                // 5. Customizable Shortcut #2 (tap to open, long-press to customize)
+                                if (!shortcut2.isEmpty) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                                    HomeCompactRow(
+                                        title = shortcut2.title,
+                                        topKicker = null,
+                                        subtitle = shortcut2.subtitle,
+                                        trailing = null,
+                                        onClick = { openShortcut(shortcut2) },
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            navigateTo(screenFactory = { act ->
+                                                HomeShortcutPickerScreen(act, slot = 2)
+                                            })
+                                        },
+                                        modifier = Modifier.weight(
+                                            if (shortcut2.subtitle.isNullOrBlank()) 0.95f else 1.05f
+                                        ),
+                                    )
+                                }
+                            }
+
+                            // Subtle Peek Divider & Cue at the bottom edge of screen 1
+                            val showScrollCue by remember(scrollToLibraryPx) {
+                                derivedStateOf { homeScrollState.value < scrollToLibraryPx / 2 }
+                            }
+                            HorizontalDivider(
+                                thickness = 1.dp,
+                                color = content.copy(alpha = 0.32f),
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(peekHeight)
+                                    .lightClickable {
+                                        coroutineScope.launch {
+                                            homeScrollState.animateScrollTo(scrollToLibraryPx)
+                                        }
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                LightText(
+                                    text = "LIBRARY",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                )
+                                LightText(
+                                    text = if (showScrollCue) "Scroll ↓" else "Standard Works & More",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                )
+                            }
+
+                            // Full Library directly below (1 tap to any volume, Conference, Hymns, or Handbook)
+                            StandardWorksData.volumes.forEach { volume ->
+                                val countLabel = if (volume.id == "dc") "138 sec" else "${volume.bookCount} books"
+                                HomeLibraryRow(
+                                    title = volume.shortTitle,
+                                    subtitle = volume.description,
+                                    trailing = countLabel,
+                                    onClick = {
+                                        if (volume.id == "dc") {
+                                            val dcBook = StandardWorksData.getBooksForVolume("dc").first()
+                                            navigateTo(screenFactory = { act ->
+                                                ChapterPickerScreen(act, dcBook)
+                                            })
+                                        } else {
+                                            navigateTo(screenFactory = { act ->
+                                                BookListScreen(act, volume)
+                                            })
+                                        }
+                                    },
+                                )
+                                HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+                            }
+
+                            HomeLibraryRow(
+                                title = "General Conference",
+                                subtitle = "Recent talks & addresses",
+                                trailing = "›",
                                 onClick = {
                                     navigateTo(screenFactory = { act ->
-                                        ReaderScreen(act, recent.contentId, recent.scrollPermille)
+                                        ConferenceListScreen(act)
                                     })
                                 },
-                                modifier = Modifier.weight(1.05f),
                             )
                             HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-                        }
 
-                        // 2. Bookmarks & Notes (compact single-line)
-                        val notesSummary = buildList {
-                            if (noteCount > 0) add("$noteCount ${if (noteCount == 1) "note" else "notes"}")
-                            if (bookmarkCount > 0) add("$bookmarkCount saved")
-                        }.joinToString(" · ").ifBlank { null }
-
-                        HomeCompactRow(
-                            title = "Bookmarks & Notes",
-                            topKicker = null,
-                            subtitle = null,
-                            trailing = notesSummary,
-                            onClick = {
-                                navigateTo(screenFactory = { act ->
-                                    BookmarksScreen(act)
-                                })
-                            },
-                            modifier = Modifier.weight(0.95f),
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-
-                        // 3. Come, Follow Me (compact: title + reading subheading)
-                        val cfmReading = currentComeFollowMe?.reading?.takeIf { it.isNotBlank() }
-                            ?: "Weekly Study"
-                        HomeCompactRow(
-                            title = "Come, Follow Me",
-                            topKicker = null,
-                            subtitle = cfmReading,
-                            trailing = null,
-                            onClick = {
-                                navigateTo(screenFactory = { act ->
-                                    ComeFollowMeScreen(act)
-                                })
-                            },
-                            modifier = Modifier.weight(1.1f),
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-
-                        // 4. Customizable Shortcut #1 (tap to open, long-press to customize)
-                        if (!shortcut1.isEmpty) {
-                            HomeCompactRow(
-                                title = shortcut1.title,
-                                topKicker = null,
-                                subtitle = shortcut1.subtitle,
-                                trailing = null,
-                                onClick = { openShortcut(shortcut1) },
-                                onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            HomeLibraryRow(
+                                title = HymnBook.HOME_AND_CHURCH.title,
+                                subtitle = "New & expanded hymns",
+                                trailing = "›",
+                                onClick = {
                                     navigateTo(screenFactory = { act ->
-                                        HomeShortcutPickerScreen(act, slot = 1)
+                                        HymnListScreen(act, HymnBook.HOME_AND_CHURCH.id)
                                     })
                                 },
-                                modifier = Modifier.weight(if (shortcut1.subtitle.isNullOrBlank()) 0.95f else 1.05f),
                             )
                             HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-                        }
 
-                        // 5. Customizable Shortcut #2 (tap to open, long-press to customize)
-                        if (!shortcut2.isEmpty) {
-                            HomeCompactRow(
-                                title = shortcut2.title,
-                                topKicker = null,
-                                subtitle = shortcut2.subtitle,
-                                trailing = null,
-                                onClick = { openShortcut(shortcut2) },
-                                onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            HomeLibraryRow(
+                                title = HymnBook.CLASSIC_1985.title,
+                                subtitle = "Classic 341 hymns",
+                                trailing = "›",
+                                onClick = {
                                     navigateTo(screenFactory = { act ->
-                                        HomeShortcutPickerScreen(act, slot = 2)
+                                        HymnListScreen(act, HymnBook.CLASSIC_1985.id)
                                     })
                                 },
-                                modifier = Modifier.weight(if (shortcut2.subtitle.isNullOrBlank()) 0.95f else 1.05f),
                             )
                             HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                            HomeLibraryRow(
+                                title = "General Handbook",
+                                subtitle = "Serving in the Church of Jesus Christ",
+                                trailing = "›",
+                                onClick = {
+                                    navigateTo(screenFactory = { act ->
+                                        HandbookListScreen(act)
+                                    })
+                                },
+                            )
+
+                            Spacer(modifier = Modifier.height(20.dp))
                         }
-
-                        // 6. Scriptures (Standard Works hub)
-                        HomeCompactRow(
-                            title = "Scriptures",
-                            topKicker = null,
-                            subtitle = null,
-                            trailing = "Standard Works",
-                            onClick = {
-                                navigateTo(screenFactory = { act ->
-                                    ScripturesHubScreen(act)
-                                })
-                            },
-                            modifier = Modifier.weight(0.95f),
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-
-                        // 7. More (General Conference, Hymns, General Handbook)
-                        HomeCompactRow(
-                            title = "More",
-                            topKicker = null,
-                            subtitle = null,
-                            trailing = "Conference · Hymns · General Handbook",
-                            onClick = {
-                                navigateTo(screenFactory = { act ->
-                                    LibraryMoreScreen(act)
-                                })
-                            },
-                            modifier = Modifier.weight(0.95f),
-                        )
-
-                        Spacer(modifier = Modifier.height(4.dp))
                     }
                 }
 
@@ -768,6 +879,51 @@ private fun HomeCompactRow(
                 lighten = true,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeLibraryRow(
+    title: String,
+    subtitle: String?,
+    trailing: String?,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .lightClickable(onClick = onClick)
+            .padding(vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            LightText(
+                text = title,
+                variant = LightTextVariant.Paragraph,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                LightText(
+                    text = subtitle,
+                    variant = LightTextVariant.Superfine,
+                    lighten = true,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        if (!trailing.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(8.dp))
+            LightText(
+                text = trailing,
+                variant = LightTextVariant.Superfine,
+                lighten = true,
+                maxLines = 1,
             )
         }
     }

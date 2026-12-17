@@ -25,6 +25,10 @@ import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.gospellibrary.model.HymnItem
 import com.thelightphone.gospellibrary.model.ReaderFontSize
 import com.thelightphone.gospellibrary.model.ReaderPageMode
+import com.thelightphone.gospellibrary.model.ReadingTrailEntry
+import com.thelightphone.gospellibrary.model.StudyScreenEntry
+import com.thelightphone.gospellibrary.model.StudySessionReducer
+import com.thelightphone.gospellibrary.model.StudySessionState
 import com.thelightphone.gospellibrary.model.WordLookupResult
 import com.thelightphone.gospellibrary.ui.WheelSensitivity
 import kotlinx.coroutines.CancellationException
@@ -76,6 +80,8 @@ class GospelRepository(
 ) {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefsLock = Any()
+    private val studySessionLock = Any()
+    private val userModifiedStudySession = AtomicBoolean(false)
     private val userModifiedPageMode = AtomicBoolean(false)
     private val userModifiedFontSize = AtomicBoolean(false)
     private val userModifiedShortcut1 = AtomicBoolean(false)
@@ -140,6 +146,9 @@ class GospelRepository(
     private val _comeFollowMeWeeks = MutableStateFlow<List<ComeFollowMeWeek>>(emptyList())
     val comeFollowMeWeeks: StateFlow<List<ComeFollowMeWeek>> = _comeFollowMeWeeks.asStateFlow()
 
+    private val _studySession = MutableStateFlow(StudySessionState())
+    val studySession: StateFlow<StudySessionState> = _studySession.asStateFlow()
+
     internal fun filesDirOrNull(): File? = appFilesDir
 
     init {
@@ -152,6 +161,7 @@ class GospelRepository(
             _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
             refreshDownloadedBibleTranslations()
             loadReaderPrefsFromDisk()
+            loadStudySessionFromDisk()
             refreshEnglishDictCounts()
         }
     }
@@ -165,8 +175,197 @@ class GospelRepository(
                 _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
                 refreshDownloadedBibleTranslations()
                 loadReaderPrefsFromDisk()
+                loadStudySessionFromDisk()
                 refreshEnglishDictCounts()
             }
+        }
+    }
+
+    private fun studySessionFile(): File? = appFilesDir?.let { File(it, "study_screens.txt") }
+
+    private fun loadStudySessionFromDisk() {
+        val file = studySessionFile() ?: return
+        synchronized(studySessionLock) {
+            if (userModifiedStudySession.get() || !file.isFile) return
+            runCatching {
+                val decoded = StudySessionReducer.decodeState(file.readText(Charsets.UTF_8))
+                if (decoded.screens.isNotEmpty() && !userModifiedStudySession.get()) {
+                    _studySession.value = decoded
+                }
+            }
+        }
+    }
+
+    private fun persistStudySessionAsync(snapshot: StudySessionState) {
+        ioScope.launch {
+            val file = studySessionFile() ?: return@launch
+            synchronized(studySessionLock) {
+                runCatching {
+                    val tmp = File(file.parentFile, "${file.name}.tmp")
+                    tmp.writeText(StudySessionReducer.encodeState(snapshot), Charsets.UTF_8)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(StudySessionReducer.encodeState(snapshot), Charsets.UTF_8)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mutateStudySession(transform: (StudySessionState) -> StudySessionState): StudySessionState {
+        val updated = synchronized(studySessionLock) {
+            userModifiedStudySession.set(true)
+            val next = transform(_studySession.value)
+            _studySession.value = next
+            next
+        }
+        persistStudySessionAsync(updated)
+        return updated
+    }
+
+    fun syncActiveStudyScreen(
+        chapter: ContentChapter,
+        scrollPermille: Int,
+        bibleTranslation: BibleTranslation,
+        departingScrollPermille: Int? = null,
+        departingTranslation: BibleTranslation? = null,
+        recordInTrail: Boolean = true,
+    ) {
+        val subtitle = chapter.subtitle?.takeIf { it.isNotBlank() } ?: defaultSubtitleForContentId(chapter.id)
+        mutateStudySession { state ->
+            StudySessionReducer.openExternalOrSyncActive(
+                state = state,
+                contentId = chapter.id,
+                title = chapter.title,
+                subtitle = subtitle,
+                scrollPermille = scrollPermille,
+                bibleTranslationId = bibleTranslation.id,
+                departingScrollPermille = departingScrollPermille,
+                departingTranslationId = departingTranslation?.id,
+                recordInTrail = recordInTrail,
+            )
+        }
+    }
+
+    fun openChapterInNewStudyScreen(
+        chapter: ContentChapter,
+        scrollPermille: Int = 0,
+        bibleTranslation: BibleTranslation = _activeBibleTranslation.value,
+        departingScrollPermille: Int? = null,
+        departingTranslation: BibleTranslation? = null,
+    ) {
+        val subtitle = chapter.subtitle?.takeIf { it.isNotBlank() } ?: defaultSubtitleForContentId(chapter.id)
+        mutateStudySession { state ->
+            StudySessionReducer.openInNewScreen(
+                state = state,
+                contentId = chapter.id,
+                title = chapter.title,
+                subtitle = subtitle,
+                scrollPermille = scrollPermille,
+                bibleTranslationId = bibleTranslation.id,
+                departingScrollPermille = departingScrollPermille,
+                departingTranslationId = departingTranslation?.id,
+            )
+        }
+    }
+
+    fun switchStudyScreen(
+        targetScreenId: String,
+        departingScrollPermille: Int?,
+        departingTranslation: BibleTranslation?,
+    ): StudyScreenEntry? {
+        val next = mutateStudySession { state ->
+            StudySessionReducer.switchToScreen(
+                state = state,
+                targetScreenId = targetScreenId,
+                departingScrollPermille = departingScrollPermille,
+                departingTranslationId = departingTranslation?.id,
+            )
+        }
+        return next.activeScreen
+    }
+
+    fun closeStudyScreen(screenId: String): StudyScreenEntry? {
+        val previousActiveId = _studySession.value.activeScreenId
+        val next = mutateStudySession { state ->
+            StudySessionReducer.closeScreen(state, screenId)
+        }
+        return if (previousActiveId == screenId) next.activeScreen else null
+    }
+
+    fun closeOtherStudyScreens() {
+        mutateStudySession { state ->
+            StudySessionReducer.closeOtherScreens(state)
+        }
+    }
+
+    fun updateActiveStudyScreenScroll(
+        contentId: String,
+        scrollPermille: Int,
+        bibleTranslation: BibleTranslation? = null,
+    ) {
+        val current = _studySession.value
+        val active = current.activeScreen ?: return
+        val clamped = scrollPermille.coerceIn(0, 1000)
+        val transId = bibleTranslation?.id ?: active.bibleTranslationId
+        if (active.contentId != contentId || (active.scrollPermille == clamped && active.bibleTranslationId == transId)) {
+            return
+        }
+        mutateStudySession { state ->
+            StudySessionReducer.updateActiveScroll(
+                state = state,
+                contentId = contentId,
+                scrollPermille = clamped,
+                bibleTranslationId = transId,
+            )
+        }
+    }
+
+    fun stepBackInReadingTrail(
+        currentScrollPermille: Int,
+        currentTranslation: BibleTranslation,
+    ): ReadingTrailEntry? {
+        var dest: ReadingTrailEntry? = null
+        mutateStudySession { state ->
+            val (next, entry) = StudySessionReducer.goBackInTrail(
+                state = state,
+                currentScrollPermille = currentScrollPermille,
+                currentTranslationId = currentTranslation.id,
+            )
+            dest = entry
+            next
+        }
+        return dest
+    }
+
+    fun stepForwardInReadingTrail(
+        currentScrollPermille: Int,
+        currentTranslation: BibleTranslation,
+    ): ReadingTrailEntry? {
+        var dest: ReadingTrailEntry? = null
+        mutateStudySession { state ->
+            val (next, entry) = StudySessionReducer.goForwardInTrail(
+                state = state,
+                currentScrollPermille = currentScrollPermille,
+                currentTranslationId = currentTranslation.id,
+            )
+            dest = entry
+            next
+        }
+        return dest
+    }
+
+    private fun defaultSubtitleForContentId(contentId: String): String {
+        val parts = contentId.split('/')
+        return when {
+            contentId.startsWith("scripture/") && parts.size >= 3 ->
+                StandardWorksData.findVolume(parts[1])?.shortTitle ?: "Scriptures"
+            contentId.startsWith("bofm/") -> "Book of Mormon"
+            contentId.startsWith("cfm/") -> "Come, Follow Me"
+            contentId.startsWith("gc/") -> "General Conference"
+            contentId.startsWith("hymn/") -> "Hymns"
+            contentId.startsWith("handbook/") -> "General Handbook"
+            else -> ""
         }
     }
 
@@ -600,6 +799,24 @@ class GospelRepository(
         if (loaded.isNotEmpty() && _comeFollowMeWeeks.value != loaded) {
             _comeFollowMeWeeks.value = loaded
         }
+    }
+
+    suspend fun getQuickJumpConferencePeriods(): List<ConferencePeriod> = withContext(Dispatchers.IO) {
+        ensureConferenceAssetLoaded()
+        val dbTalks = database.conferenceTalkDao().getAllTalksSync()
+        GeneralConferenceData.getConferencePeriods(dbTalks)
+    }
+
+    suspend fun getQuickJumpHymns(book: HymnBook): List<HymnItem> = withContext(Dispatchers.IO) {
+        ensureHymnsLoaded()
+        val synced = database.hymnDao().getAllSyncedHymnsSync()
+        HymnsData.getHymnsForBook(book, synced)
+    }
+
+    suspend fun getQuickJumpHandbookChapters(): List<HandbookChapterItem> = withContext(Dispatchers.IO) {
+        ensureHandbookLoaded()
+        val synced = database.handbookDao().getAllSyncedChaptersSync()
+        HandbookData.getChapters(synced)
     }
 
     fun isChapterBookmarked(contentId: String): Flow<Boolean> =

@@ -78,6 +78,8 @@ import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.ParagraphModeFormatter
 import com.thelightphone.gospellibrary.model.ReaderFontSize
 import com.thelightphone.gospellibrary.model.ReaderPageMode
+import com.thelightphone.gospellibrary.model.StudyScreenEntry
+import com.thelightphone.gospellibrary.model.StudySessionState
 import com.thelightphone.gospellibrary.model.WordAnchor
 import com.thelightphone.gospellibrary.model.WordLookupResult
 import com.thelightphone.gospellibrary.model.WordNoteUtils
@@ -558,6 +560,7 @@ class ReaderViewModel(
         repository.downloadedBibleTranslations
     val activeBibleTranslation: StateFlow<BibleTranslation> =
         repository.activeBibleTranslation
+    val studySession: StateFlow<StudySessionState> = repository.studySession
 
     private val _isLoadingLanguage = MutableStateFlow(false)
     val isLoadingLanguage: StateFlow<Boolean> = _isLoadingLanguage.asStateFlow()
@@ -707,14 +710,18 @@ class ReaderViewModel(
         bibleTranslation: BibleTranslation = activeBibleTranslation.value,
         explicitScrollPermille: Int? = null,
         saveCurrentScroll: Boolean = true,
+        openInNewScreen: Boolean = false,
+        recordInTrail: Boolean = true,
     ) {
         val previousId = _contentId.value
+        val departingScroll = currentScrollPermille.coerceIn(0, 1000)
+        val departingTranslation = activeBibleTranslation.value
         val now = System.currentTimeMillis()
 
         // Briefly remember where we were on the chapter we're leaving (for flip-back comparisons)
         if (saveCurrentScroll && previousId != id && _chapter.value?.id == previousId) {
             recentScrollPositions[previousId] = RecentScrollEntry(
-                permille = currentScrollPermille.coerceIn(0, 1000),
+                permille = departingScroll,
                 savedAtMs = now,
             )
             recentScrollPositions.entries.removeAll { (_, entry) ->
@@ -732,7 +739,7 @@ class ReaderViewModel(
                     0 // New chapter always starts cleanly at the top
                 }
             }
-            else -> currentScrollPermille.coerceIn(0, 1000)
+            else -> departingScroll
         }
 
         _contentId.value = id
@@ -784,6 +791,24 @@ class ReaderViewModel(
 
             if (resolvedChapter != null) {
                 repository.recordLastRead(resolvedChapter, targetPermille)
+                if (openInNewScreen) {
+                    repository.openChapterInNewStudyScreen(
+                        chapter = resolvedChapter,
+                        scrollPermille = targetPermille,
+                        bibleTranslation = bibleTranslation,
+                        departingScrollPermille = if (saveCurrentScroll) departingScroll else null,
+                        departingTranslation = if (saveCurrentScroll) departingTranslation else null,
+                    )
+                } else {
+                    repository.syncActiveStudyScreen(
+                        chapter = resolvedChapter,
+                        scrollPermille = targetPermille,
+                        bibleTranslation = bibleTranslation,
+                        departingScrollPermille = if (saveCurrentScroll) departingScroll else null,
+                        departingTranslation = if (saveCurrentScroll) departingTranslation else null,
+                        recordInTrail = recordInTrail,
+                    )
+                }
             }
 
             bookmarkJob?.cancel()
@@ -800,6 +825,138 @@ class ReaderViewModel(
                 }
             }
         }
+    }
+
+    fun jumpToDestination(
+        targetContentId: String,
+        openInNewScreen: Boolean,
+        currentScroll: Int,
+    ) {
+        currentScrollPermille = currentScroll.coerceIn(0, 1000)
+        loadContent(
+            id = targetContentId,
+            explicitScrollPermille = 0,
+            saveCurrentScroll = true,
+            openInNewScreen = openInNewScreen,
+            recordInTrail = true,
+        )
+    }
+
+    fun switchToStudyScreen(
+        target: StudyScreenEntry,
+        currentScroll: Int,
+    ) {
+        val clamped = currentScroll.coerceIn(0, 1000)
+        currentScrollPermille = clamped
+        val activated = repository.switchStudyScreen(
+            targetScreenId = target.id,
+            departingScrollPermille = clamped,
+            departingTranslation = activeBibleTranslation.value,
+        ) ?: return
+
+        val resolvedTranslation = if (BibleTranslationService.isBibleContentId(activated.contentId)) {
+            val parsed = BibleTranslation.fromId(activated.bibleTranslationId)
+            if (parsed in availableBibleTranslations.value) {
+                repository.setActiveBibleTranslation(parsed)
+                parsed
+            } else {
+                activeBibleTranslation.value
+            }
+        } else {
+            activeBibleTranslation.value
+        }
+
+        if (activated.contentId == _contentId.value && _chapter.value?.id == activated.contentId) {
+            return
+        }
+
+        loadContent(
+            id = activated.contentId,
+            bibleTranslation = resolvedTranslation,
+            explicitScrollPermille = activated.scrollPermille,
+            saveCurrentScroll = false,
+            openInNewScreen = false,
+            recordInTrail = false,
+        )
+    }
+
+    fun closeStudyScreen(screenId: String, currentScroll: Int) {
+        val clamped = currentScroll.coerceIn(0, 1000)
+        currentScrollPermille = clamped
+        val replacement = repository.closeStudyScreen(screenId) ?: return
+        val resolvedTranslation = if (BibleTranslationService.isBibleContentId(replacement.contentId)) {
+            val parsed = BibleTranslation.fromId(replacement.bibleTranslationId)
+            if (parsed in availableBibleTranslations.value) {
+                repository.setActiveBibleTranslation(parsed)
+                parsed
+            } else {
+                activeBibleTranslation.value
+            }
+        } else {
+            activeBibleTranslation.value
+        }
+        loadContent(
+            id = replacement.contentId,
+            bibleTranslation = resolvedTranslation,
+            explicitScrollPermille = replacement.scrollPermille,
+            saveCurrentScroll = false,
+            openInNewScreen = false,
+            recordInTrail = false,
+        )
+    }
+
+    fun closeOtherStudyScreens() {
+        repository.closeOtherStudyScreens()
+    }
+
+    fun stepBackInTrail(currentScroll: Int) {
+        val clamped = currentScroll.coerceIn(0, 1000)
+        currentScrollPermille = clamped
+        val dest = repository.stepBackInReadingTrail(clamped, activeBibleTranslation.value) ?: return
+        val resolvedTranslation = if (BibleTranslationService.isBibleContentId(dest.contentId)) {
+            val parsed = BibleTranslation.fromId(dest.bibleTranslationId)
+            if (parsed in availableBibleTranslations.value) {
+                repository.setActiveBibleTranslation(parsed)
+                parsed
+            } else {
+                activeBibleTranslation.value
+            }
+        } else {
+            activeBibleTranslation.value
+        }
+        loadContent(
+            id = dest.contentId,
+            bibleTranslation = resolvedTranslation,
+            explicitScrollPermille = dest.scrollPermille,
+            saveCurrentScroll = false,
+            openInNewScreen = false,
+            recordInTrail = false,
+        )
+    }
+
+    fun stepForwardInTrail(currentScroll: Int) {
+        val clamped = currentScroll.coerceIn(0, 1000)
+        currentScrollPermille = clamped
+        val dest = repository.stepForwardInReadingTrail(clamped, activeBibleTranslation.value) ?: return
+        val resolvedTranslation = if (BibleTranslationService.isBibleContentId(dest.contentId)) {
+            val parsed = BibleTranslation.fromId(dest.bibleTranslationId)
+            if (parsed in availableBibleTranslations.value) {
+                repository.setActiveBibleTranslation(parsed)
+                parsed
+            } else {
+                activeBibleTranslation.value
+            }
+        } else {
+            activeBibleTranslation.value
+        }
+        loadContent(
+            id = dest.contentId,
+            bibleTranslation = resolvedTranslation,
+            explicitScrollPermille = dest.scrollPermille,
+            saveCurrentScroll = false,
+            openInNewScreen = false,
+            recordInTrail = false,
+        )
     }
 
     fun consumePendingScrollRestore() {
@@ -824,6 +981,7 @@ class ReaderViewModel(
         scrollSaveJob = viewModelScope.launch {
             delay(800L)
             repository.updateLastReadScroll(renderedChapterId, clamped)
+            repository.updateActiveStudyScreenScroll(renderedChapterId, clamped, activeBibleTranslation.value)
         }
     }
 
@@ -1347,6 +1505,10 @@ class ReaderScreen(
         val currentLanguage by viewModel.currentLanguage.collectAsState()
         val availableBibleTranslations by viewModel.availableBibleTranslations.collectAsState()
         val activeBibleTranslation by viewModel.activeBibleTranslation.collectAsState()
+        val studySession by viewModel.studySession.collectAsState()
+        var showQuickJump by remember { mutableStateOf(false) }
+        var quickJumpForNewScreen by remember { mutableStateOf(false) }
+        var showStudyScreens by remember { mutableStateOf(false) }
         val isLoadingLanguage by viewModel.isLoadingLanguage.collectAsState()
         val languageNotice by viewModel.languageNotice.collectAsState()
         val lookupEnabled by viewModel.lookupEnabled.collectAsState()
@@ -1673,6 +1835,7 @@ class ReaderScreen(
         val showBibleTranslationToggle = isBibleChapter && availableBibleTranslations.size > 1
         val showLanguageToggle = availableLanguages.size > 1
         val showCustomTitleRow = showBibleTranslationToggle || showLanguageToggle
+        val isNavOverlayOpen = showQuickJump || showStudyScreens
         val isOverlayOpen = heldWord != null || isLookingUp || lookupResult != null
 
         val sessionWheelMode by WheelModeSession.active.collectAsState()
@@ -1681,11 +1844,11 @@ class ReaderScreen(
         wheelControlsActive = wheelControlsEnabled || sessionWheelMode
         wheelPagedMode = pageMode == ReaderPageMode.PAGED
         wheelSheetMusic = activeSheetMusic
-        wheelOverlayBlocked = isOverlayOpen || isSelectingNoteWords || composingNote != null
+        wheelOverlayBlocked = isOverlayOpen || isNavOverlayOpen || isSelectingNoteWords || composingNote != null
         wheelModeActive = showWheelMode
 
-        LaunchedEffect(isFullScreen, isOverlayOpen, isSelectingNoteWords) {
-            if (!isFullScreen || isOverlayOpen || isSelectingNoteWords) {
+        LaunchedEffect(isFullScreen, isOverlayOpen, isNavOverlayOpen, isSelectingNoteWords) {
+            if (!isFullScreen || isOverlayOpen || isNavOverlayOpen || isSelectingNoteWords) {
                 showFullScreenHud = false
             }
         }
@@ -1728,8 +1891,17 @@ class ReaderScreen(
             fontSize,
             wheelSensitivity,
             wheelSpinAcceleration,
+            studySession.screens.size,
         ) {
             buildList {
+                add(WheelDialItem("quick_jump", "Quick Jump", trailing = "▾"))
+                add(
+                    WheelDialItem(
+                        id = "study_screens",
+                        title = "Study Screens",
+                        trailing = "${studySession.screens.size.coerceAtLeast(1)}/5",
+                    )
+                )
                 if (pageMode == ReaderPageMode.PAGED && currentPageIdx > 0) {
                     add(WheelDialItem("prev_page", "Previous Page", trailing = "‹"))
                 }
@@ -1796,6 +1968,15 @@ class ReaderScreen(
 
         val activateReaderWheelItem: (WheelDialItem) -> Unit = { item ->
             when (item.id) {
+                "quick_jump" -> {
+                    showWheelMode = false
+                    quickJumpForNewScreen = false
+                    showQuickJump = true
+                }
+                "study_screens" -> {
+                    showWheelMode = false
+                    showStudyScreens = true
+                }
                 "prev_page" -> {
                     showWheelMode = false
                     goPrevPageOrChapter()
@@ -2064,7 +2245,7 @@ class ReaderScreen(
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
                     .readerHorizontalSwipes(
-                        enabled = !isOverlayOpen && !isSelectingNoteWords &&
+                        enabled = !isOverlayOpen && !isNavOverlayOpen && !isSelectingNoteWords &&
                             (!activeSheetMusic || sheetViewMode != SheetMusicViewMode.PAN || sheetZoomScale <= 1.02f),
                         onEdgeSwipeBack = { goBack() },
                         onSwipeRight = {
@@ -2167,11 +2348,16 @@ class ReaderScreen(
                                         Spacer(modifier = Modifier.width(6.dp))
                                     }
                                     LightText(
-                                        text = chapter?.title ?: "Reader",
+                                        text = "${chapter?.title ?: "Reader"} ▾",
                                         variant = LightTextVariant.Fine,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .lightClickable {
+                                                quickJumpForNewScreen = false
+                                                showQuickJump = true
+                                            }
                                     )
                                     if (showLanguageToggle) {
                                         Spacer(modifier = Modifier.width(6.dp))
@@ -2195,10 +2381,14 @@ class ReaderScreen(
                                 }
                             } else {
                                 LightText(
-                                    text = chapter?.title ?: "Reader",
+                                    text = "${chapter?.title ?: "Reader"} ▾",
                                     variant = LightTextVariant.Fine,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.lightClickable {
+                                        quickJumpForNewScreen = false
+                                        showQuickJump = true
+                                    }
                                 )
                             }
                         }
@@ -2437,6 +2627,58 @@ class ReaderScreen(
                                     LightText(
                                         text = pageMode.chipLabel,
                                         variant = LightTextVariant.Detail
+                                    )
+                                }
+
+                                if (studySession.previousTrailEntry != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .border(
+                                                width = 1.dp,
+                                                color = LightThemeTokens.colors.content.copy(alpha = 0.6f),
+                                                shape = RoundedCornerShape(4.dp)
+                                            )
+                                            .lightClickable { viewModel.stepBackInTrail(readCurrentPermille()) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        LightText(
+                                            text = "↩",
+                                            variant = LightTextVariant.Detail,
+                                        )
+                                    }
+                                }
+
+                                val screenCount = studySession.screens.size.coerceAtLeast(1)
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .background(
+                                            color = if (screenCount > 1) {
+                                                LightThemeTokens.colors.content
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            shape = RoundedCornerShape(4.dp),
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = LightThemeTokens.colors.content.copy(
+                                                alpha = if (screenCount > 1) 0.9f else 0.45f
+                                            ),
+                                            shape = RoundedCornerShape(4.dp)
+                                        )
+                                        .lightClickable { showStudyScreens = true }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    LightText(
+                                        text = "$screenCount",
+                                        variant = LightTextVariant.Detail,
+                                        color = if (screenCount > 1) {
+                                            LightThemeTokens.colors.background
+                                        } else {
+                                            LightThemeTokens.colors.content
+                                        },
                                     )
                                 }
 
@@ -2913,11 +3155,17 @@ class ReaderScreen(
                             bookmarkOnLeft = bookmarkOnLeft,
                         ) {
                             Column(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .lightClickable {
+                                        showFullScreenHud = false
+                                        quickJumpForNewScreen = false
+                                        showQuickJump = true
+                                    },
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 LightText(
-                                    text = chapter?.title ?: "Reader",
+                                    text = "${chapter?.title ?: "Reader"} ▾",
                                     variant = LightTextVariant.Detail,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -3034,22 +3282,104 @@ class ReaderScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val hudPrevTrail = studySession.previousTrailEntry
+                            if (hudPrevTrail != null) {
+                                HudChip(
+                                    label = "↩ ${hudPrevTrail.title}",
+                                    modifier = Modifier.weight(1.25f),
+                                ) {
+                                    showFullScreenHud = false
+                                    viewModel.stepBackInTrail(readCurrentPermille())
+                                }
+                            } else {
+                                HudChip(
+                                    label = "Jump ▾",
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    showFullScreenHud = false
+                                    quickJumpForNewScreen = false
+                                    showQuickJump = true
+                                }
+                            }
                             HudChip(
-                                label = if (wheelControlsEnabled) "Wheel ON" else "Wheel OFF",
-                                active = wheelControlsEnabled,
+                                label = "Screens (${studySession.screens.size.coerceAtLeast(1)})",
+                                active = studySession.screens.size > 1,
                                 modifier = Modifier.weight(1f),
+                            ) {
+                                showFullScreenHud = false
+                                showStudyScreens = true
+                            }
+                            HudChip(
+                                label = if (wheelControlsEnabled) "Wheel" else "Wheel Off",
+                                active = wheelControlsEnabled,
+                                modifier = Modifier.weight(0.95f),
                             ) {
                                 viewModel.toggleWheelControls()
                             }
                             HudChip(
-                                label = "Settings",
-                                modifier = Modifier.weight(1f),
+                                label = "Set",
+                                modifier = Modifier.weight(0.65f),
                             ) {
                                 showFullScreenHud = false
                                 navigateTo(screenFactory = { act -> SettingsScreen(act) })
                             }
                         }
                     }
+                }
+
+                // In-Reader Breadcrumb Quick-Jump Overlay
+                if (showQuickJump) {
+                    ReaderQuickJumpOverlay(
+                        currentContentId = chapter?.id,
+                        repository = repository,
+                        startForNewScreen = quickJumpForNewScreen,
+                        canOpenInNewScreen = studySession.canAddScreen,
+                        onSelectDestination = { targetId, openNew ->
+                            showQuickJump = false
+                            quickJumpForNewScreen = false
+                            viewModel.jumpToDestination(
+                                targetContentId = targetId,
+                                openInNewScreen = openNew,
+                                currentScroll = readCurrentPermille(),
+                            )
+                        },
+                        onDismiss = {
+                            showQuickJump = false
+                            quickJumpForNewScreen = false
+                        },
+                    )
+                }
+
+                // Curated Study Screens + Cross-Reference Trail Overlay
+                if (showStudyScreens) {
+                    StudyScreensOverlay(
+                        session = studySession,
+                        currentScrollPermille = readCurrentPermille(),
+                        onSwitchScreen = { target ->
+                            showStudyScreens = false
+                            viewModel.switchToStudyScreen(target, readCurrentPermille())
+                        },
+                        onCloseScreen = { screenId ->
+                            viewModel.closeStudyScreen(screenId, readCurrentPermille())
+                        },
+                        onCloseOthers = {
+                            viewModel.closeOtherStudyScreens()
+                        },
+                        onAddNewScreen = {
+                            showStudyScreens = false
+                            quickJumpForNewScreen = true
+                            showQuickJump = true
+                        },
+                        onGoBackInTrail = {
+                            showStudyScreens = false
+                            viewModel.stepBackInTrail(readCurrentPermille())
+                        },
+                        onGoForwardInTrail = {
+                            showStudyScreens = false
+                            viewModel.stepForwardInTrail(readCurrentPermille())
+                        },
+                        onDismiss = { showStudyScreens = false },
+                    )
                 }
 
                 // Clean Wheel Mode Quick Menu (hold wheel to toggle)
