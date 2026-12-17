@@ -1,6 +1,8 @@
 package com.thelightphone.gospellibrary.data
 
 import com.thelightphone.gospellibrary.db.BookmarkEntity
+import com.thelightphone.gospellibrary.db.HighlightEntity
+import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.toolmanager.LightFileProvider
 import kotlinx.coroutines.Dispatchers
@@ -44,23 +46,60 @@ data class GospelNoteBackupDto(
 )
 
 @Serializable
+data class GospelHighlightBackupDto(
+    val contentId: String,
+    val verseNumber: Int,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class GospelLastReadBackupDto(
+    val contentId: String,
+    val title: String,
+    val subtitle: String? = null,
+    val scrollPermille: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Serializable
 data class GospelStudyBackupDto(
-    val formatVersion: Int = 1,
+    val formatVersion: Int = 2,
     val exportedAtEpochMs: Long = System.currentTimeMillis(),
     val bookmarks: List<GospelBookmarkBackupDto> = emptyList(),
     val notes: List<GospelNoteBackupDto> = emptyList(),
+    val highlights: List<GospelHighlightBackupDto> = emptyList(),
+    val lastRead: GospelLastReadBackupDto? = null,
+    val settings: Map<String, String> = emptyMap(),
 )
 
 data class GospelStudyImportResult(
     val bookmarksAdded: Int = 0,
     val notesAdded: Int = 0,
+    val highlightsAdded: Int = 0,
+    val settingsRestored: Int = 0,
+    val studyFilesAdded: Int = 0,
     val filesProcessed: Int = 0,
-)
+) {
+    fun summaryText(): String {
+        val parts = mutableListOf<String>()
+        if (notesAdded > 0) parts += "$notesAdded note${if (notesAdded == 1) "" else "s"}"
+        if (bookmarksAdded > 0) parts += "$bookmarksAdded bookmark${if (bookmarksAdded == 1) "" else "s"}"
+        if (highlightsAdded > 0) parts += "$highlightsAdded highlight${if (highlightsAdded == 1) "" else "s"}"
+        if (settingsRestored > 0) parts += "$settingsRestored setting${if (settingsRestored == 1) "" else "s"}"
+        if (studyFilesAdded > 0) parts += "$studyFilesAdded study file${if (studyFilesAdded == 1) "" else "s"}"
+        return if (parts.isEmpty()) {
+            "Backup checked — already up to date"
+        } else {
+            "Restored " + parts.joinToString(", ")
+        }
+    }
+}
 
 /**
- * Handles portable JSON + Markdown export, deduplicated restore, and LightOS USB Dashboard /
- * Cloud Backup mirroring (`files/shared/study_backup/` and `files/shared/import/`) for
- * Gospel Library study notes, underlined passages, and bookmarks.
+ * Handles portable JSON v2 + Markdown + ZIP export, deduplicated restore, and LightOS USB Dashboard /
+ * Cloud Backup / Wi-Fi Transfer mirroring (`files/shared/study_backup/`, `files/shared/study_books/`,
+ * and `files/shared/import/`) for Gospel Library study notes, underlined passages, bookmarks,
+ * highlights, reading progress, per-volume/per-book dictionary preferences, and custom study files.
  */
 object GospelStudyBackup {
 
@@ -82,16 +121,22 @@ object GospelStudyBackup {
     fun studyBackupDir(filesDir: File): File =
         File(sharedRoot(filesDir), "study_backup").apply { if (!exists()) mkdirs() }
 
+    fun studyBooksDir(filesDir: File): File =
+        File(sharedRoot(filesDir), "study_books").apply { if (!exists()) mkdirs() }
+
     fun importDir(filesDir: File): File =
         File(sharedRoot(filesDir), "import").apply { if (!exists()) mkdirs() }
 
     fun encodeBackupJson(
         bookmarks: List<BookmarkEntity>,
         notes: List<NoteEntity>,
+        highlights: List<HighlightEntity> = emptyList(),
+        lastRead: LastReadEntity? = null,
+        settings: Map<String, String> = emptyMap(),
         exportedAtEpochMs: Long = System.currentTimeMillis(),
     ): String {
         val dto = GospelStudyBackupDto(
-            formatVersion = 1,
+            formatVersion = 2,
             exportedAtEpochMs = exportedAtEpochMs,
             bookmarks = bookmarks.map { b ->
                 GospelBookmarkBackupDto(
@@ -116,6 +161,23 @@ object GospelStudyBackup {
                     updatedAt = n.updatedAt,
                 )
             },
+            highlights = highlights.map { h ->
+                GospelHighlightBackupDto(
+                    contentId = h.contentId,
+                    verseNumber = h.verseNumber,
+                    createdAt = h.createdAt,
+                )
+            },
+            lastRead = lastRead?.let { lr ->
+                GospelLastReadBackupDto(
+                    contentId = lr.contentId,
+                    title = lr.title,
+                    subtitle = lr.subtitle,
+                    scrollPermille = lr.scrollPermille,
+                    updatedAt = lr.updatedAt,
+                )
+            },
+            settings = settings,
         )
         return json.encodeToString(dto)
     }
@@ -178,18 +240,41 @@ object GospelStudyBackup {
     fun exportStudyZipBytes(
         bookmarks: List<BookmarkEntity>,
         notes: List<NoteEntity>,
+        highlights: List<HighlightEntity> = emptyList(),
+        lastRead: LastReadEntity? = null,
+        settings: Map<String, String> = emptyMap(),
+        studyBooksDir: File? = null,
     ): ByteArray {
-        val backupJson = encodeBackupJson(bookmarks, notes)
+        val backupJson = encodeBackupJson(
+            bookmarks = bookmarks,
+            notes = notes,
+            highlights = highlights,
+            lastRead = lastRead,
+            settings = settings,
+        )
         val markdown = renderStudyMarkdown(bookmarks, notes)
+        val studyFiles = studyBooksDir?.takeIf { it.isDirectory }
+            ?.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase(Locale.US) }
+            .orEmpty()
+
         val readme = buildString {
-            appendLine("Gospel Library — Study Notes & Bookmarks Backup")
-            appendLine("===============================================")
-            appendLine("Notes:     ${notes.size}")
-            appendLine("Bookmarks: ${bookmarks.size}")
+            appendLine("Gospel Library — Full Study Backup (v2)")
+            appendLine("=======================================")
+            appendLine("Notes:        ${notes.size}")
+            appendLine("Bookmarks:    ${bookmarks.size}")
+            appendLine("Highlights:   ${highlights.size}")
+            appendLine("Settings:     ${settings.size} (including Paragraph Mode & per-volume/book dictionaries)")
+            if (studyFiles.isNotEmpty()) {
+                appendLine("Study Files:  ${studyFiles.size}")
+            }
             appendLine()
-            appendLine("- $BACKUP_JSON_NAME  Lossless backup (drop into Gospel Library's Import folder on Light Dashboard to restore).")
-            appendLine("- $BACKUP_MD_NAME    Human-readable Markdown copy of all your notes, underlines, and bookmarks.")
+            appendLine("To restore into any Gospel Library build:")
+            appendLine("  1. Open Settings -> Backup & Transfer (Wi-Fi) and upload this .zip, OR")
+            appendLine("  2. Drop this .zip (or $BACKUP_JSON_NAME) into Gospel Library's Import folder on USB Dashboard.")
         }
+
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
             fun addText(name: String, text: String) {
@@ -200,13 +285,20 @@ object GospelStudyBackup {
             addText("README.txt", readme)
             addText(BACKUP_JSON_NAME, backupJson)
             addText(BACKUP_MD_NAME, markdown)
+            for (file in studyFiles) {
+                runCatching {
+                    zos.putNextEntry(ZipEntry("study_books/${file.name}"))
+                    zos.write(file.readBytes())
+                    zos.closeEntry()
+                }
+            }
         }
         return baos.toByteArray()
     }
 
     /**
      * Filters [incoming] against [existing] so repeated restores never create duplicate
-     * bookmarks or notes.
+     * bookmarks, notes, or highlights.
      */
     fun filterNewBookmarks(
         existing: List<BookmarkEntity>,
@@ -251,6 +343,108 @@ object GospelStudyBackup {
         }
     }
 
+    fun filterNewHighlights(
+        existing: List<HighlightEntity>,
+        incoming: List<GospelHighlightBackupDto>,
+    ): List<HighlightEntity> {
+        val seen = existing.map { it.contentId to it.verseNumber }.toMutableSet()
+        return incoming.mapNotNull { dto ->
+            if (!seen.add(dto.contentId to dto.verseNumber)) return@mapNotNull null
+            HighlightEntity(
+                contentId = dto.contentId,
+                verseNumber = dto.verseNumber,
+                createdAt = dto.createdAt,
+            )
+        }
+    }
+
+    /**
+     * Restores an uploaded `.zip` or `.json` backup (or saves a custom `.txt`/`.md` study file)
+     * directly into [repository]. Used by both Wi-Fi Backup & Transfer and USB Import.
+     */
+    suspend fun restoreUploadedBytes(
+        fileName: String,
+        bytes: ByteArray,
+        repository: GospelRepository,
+    ): GospelStudyImportResult = withContext(Dispatchers.IO) {
+        val safeName = sanitizeFileName(fileName)
+        val ext = safeName.substringAfterLast('.', "").lowercase(Locale.US)
+        val filesDir = repository.filesDirOrNull()
+
+        var bookmarksAdded = 0
+        var notesAdded = 0
+        var highlightsAdded = 0
+        var settingsRestored = 0
+        var studyFilesAdded = 0
+        var processed = 0
+
+        when (ext) {
+            "json" -> {
+                val dto = decodeBackupJson(bytes.toString(Charsets.UTF_8))
+                val res = repository.importStudyBackup(dto)
+                bookmarksAdded += res.bookmarksAdded
+                notesAdded += res.notesAdded
+                highlightsAdded += res.highlightsAdded
+                settingsRestored += res.settingsRestored
+                processed = 1
+            }
+            "zip" -> {
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val name = entry.name
+                        if (!entry.isDirectory && !name.contains("__MACOSX") && !name.contains("..")) {
+                            val entryBytes = zis.readBytes()
+                            when {
+                                name.endsWith(".json", ignoreCase = true) -> {
+                                    runCatching {
+                                        val dto = decodeBackupJson(entryBytes.toString(Charsets.UTF_8))
+                                        val res = repository.importStudyBackup(dto)
+                                        bookmarksAdded += res.bookmarksAdded
+                                        notesAdded += res.notesAdded
+                                        highlightsAdded += res.highlightsAdded
+                                        settingsRestored += res.settingsRestored
+                                        processed = 1
+                                    }
+                                }
+                                name.startsWith("study_books/", ignoreCase = true) && filesDir != null -> {
+                                    val baseName = sanitizeFileName(name.substringAfterLast('/'))
+                                    if (baseName.isNotBlank()) {
+                                        writeAtomically(File(studyBooksDir(filesDir), baseName), entryBytes)
+                                        studyFilesAdded++
+                                        processed = 1
+                                    }
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+            "txt", "md" -> {
+                if (filesDir != null) {
+                    writeAtomically(File(studyBooksDir(filesDir), safeName), bytes)
+                    studyFilesAdded++
+                    processed = 1
+                }
+            }
+        }
+
+        if (processed > 0) {
+            syncSharedBackupMirror(repository)
+        }
+
+        GospelStudyImportResult(
+            bookmarksAdded = bookmarksAdded,
+            notesAdded = notesAdded,
+            highlightsAdded = highlightsAdded,
+            settingsRestored = settingsRestored,
+            studyFilesAdded = studyFilesAdded,
+            filesProcessed = processed,
+        )
+    }
+
     suspend fun syncSharedBackupMirror(repository: GospelRepository) = withContext(Dispatchers.IO) {
         val filesDir = repository.filesDirOrNull() ?: return@withContext
         mirrorMutex.withLock {
@@ -258,9 +452,18 @@ object GospelStudyBackup {
                 val dir = studyBackupDir(filesDir)
                 val bookmarks = repository.getAllBookmarksSync()
                 val notes = repository.getAllNotesSync()
+                val highlights = repository.getAllHighlightsSync()
+                val lastRead = repository.getLastReadSync()
+                val settings = repository.getPortableSettingsSync()
                 writeAtomically(
                     File(dir, BACKUP_JSON_NAME),
-                    encodeBackupJson(bookmarks, notes).toByteArray(Charsets.UTF_8),
+                    encodeBackupJson(
+                        bookmarks = bookmarks,
+                        notes = notes,
+                        highlights = highlights,
+                        lastRead = lastRead,
+                        settings = settings,
+                    ).toByteArray(Charsets.UTF_8),
                 )
                 writeAtomically(
                     File(dir, BACKUP_MD_NAME),
@@ -283,56 +486,42 @@ object GospelStudyBackup {
 
                 var bookmarksAdded = 0
                 var notesAdded = 0
+                var highlightsAdded = 0
+                var settingsRestored = 0
+                var studyFilesAdded = 0
                 var filesProcessed = 0
 
                 for (file in files) {
-                    val ext = file.extension.lowercase(Locale.US)
-                    val payloads = mutableListOf<String>()
-                    runCatching {
-                        when (ext) {
-                            "json" -> payloads += file.readText(Charsets.UTF_8)
-                            "zip" -> {
-                                ZipInputStream(ByteArrayInputStream(file.readBytes())).use { zis ->
-                                    var entry = zis.nextEntry
-                                    while (entry != null) {
-                                        if (!entry.isDirectory && entry.name.endsWith(".json", ignoreCase = true) && !entry.name.contains("__MACOSX")) {
-                                            payloads += zis.readBytes().toString(Charsets.UTF_8)
-                                        }
-                                        zis.closeEntry()
-                                        entry = zis.nextEntry
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    var fileImported = false
-                    for (raw in payloads) {
-                        runCatching {
-                            val dto = decodeBackupJson(raw)
-                            val (bAdded, nAdded) = repository.importStudyBackup(dto)
-                            bookmarksAdded += bAdded
-                            notesAdded += nAdded
-                            fileImported = true
-                        }
-                    }
-                    if (fileImported) {
+                    val res = runCatching {
+                        restoreUploadedBytes(file.name, file.readBytes(), repository)
+                    }.getOrNull()
+                    if (res != null && res.filesProcessed > 0) {
+                        bookmarksAdded += res.bookmarksAdded
+                        notesAdded += res.notesAdded
+                        highlightsAdded += res.highlightsAdded
+                        settingsRestored += res.settingsRestored
+                        studyFilesAdded += res.studyFilesAdded
                         filesProcessed++
                         runCatching { file.delete() }
                     }
                 }
 
-                if (filesProcessed > 0) {
-                    syncSharedBackupMirror(repository)
-                }
-
                 GospelStudyImportResult(
                     bookmarksAdded = bookmarksAdded,
                     notesAdded = notesAdded,
+                    highlightsAdded = highlightsAdded,
+                    settingsRestored = settingsRestored,
+                    studyFilesAdded = studyFilesAdded,
                     filesProcessed = filesProcessed,
                 )
             }
         }
+
+    private fun sanitizeFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("""[^\w.\- ()]"""), "_").take(120)
+        return cleaned.ifBlank { "backup.zip" }
+    }
 
     private fun writeAtomically(dest: File, bytes: ByteArray) {
         dest.parentFile?.mkdirs()

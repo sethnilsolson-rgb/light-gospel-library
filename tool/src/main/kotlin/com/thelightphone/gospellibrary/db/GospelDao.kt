@@ -42,6 +42,9 @@ interface BookmarkDao {
 
 @Dao
 interface HighlightDao {
+    @Query("SELECT * FROM highlights ORDER BY createdAt DESC")
+    suspend fun getAllHighlightsSync(): List<HighlightEntity>
+
     @Query("SELECT verseNumber FROM highlights WHERE contentId = :contentId")
     fun getHighlightedVerseNumbers(contentId: String): Flow<List<Int>>
 
@@ -59,6 +62,9 @@ interface HighlightDao {
 interface LastReadDao {
     @Query("SELECT * FROM last_read WHERE recordId = 'singleton' LIMIT 1")
     fun getLastRead(): Flow<LastReadEntity?>
+
+    @Query("SELECT * FROM last_read WHERE recordId = 'singleton' LIMIT 1")
+    suspend fun getLastReadSync(): LastReadEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveLastRead(entity: LastReadEntity)

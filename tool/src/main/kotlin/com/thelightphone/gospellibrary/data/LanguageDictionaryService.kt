@@ -2,6 +2,8 @@ package com.thelightphone.gospellibrary.data
 
 import com.thelightphone.gospellibrary.db.LanguageDictEntryEntity
 import com.thelightphone.gospellibrary.db.LanguageDictionaryDao
+import com.thelightphone.gospellibrary.model.DictionaryHit
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.WordLookupMatch
 import com.thelightphone.gospellibrary.model.WordLookupResult
@@ -9,7 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedReader
@@ -24,6 +28,10 @@ object LanguageDictionaryService {
 
     private const val WEBSTER_1828_CSV_URL =
         "https://raw.githubusercontent.com/akaitsurugi/webster1828/main/webster1828.csv"
+    private const val WORDSET_BASE_URL =
+        "https://raw.githubusercontent.com/wordset/wordset-dictionary/master/data/"
+    private const val GCIDE_CSV_URL =
+        "https://raw.githubusercontent.com/benjihillard/English-Dictionary-Database/main/english%20Dictionary.csv"
     private const val CC_CEDICT_GZ_URL =
         "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.txt.gz"
     private const val EDICT2_GZ_URL =
@@ -109,6 +117,270 @@ object LanguageDictionaryService {
             onProgress("${language.dictLabel} enabled (auto-caches offline)")
             0
         }
+    }
+
+    /**
+     * Downloads an English dictionary pack (Webster's 1828, Modern English Wordset,
+     * Classic Literary GCIDE, or enables Live Modern Online) into Room SQLite.
+     */
+    suspend fun downloadEnglishPack(
+        pack: EnglishDictionaryPack,
+        dao: LanguageDictionaryDao,
+        onProgress: (String) -> Unit,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            if (pack == EnglishDictionaryPack.ONLINE_MODERN) {
+                onProgress("Live Modern Dictionary enabled (auto-caches offline)")
+                val existing = dao.countEntries(pack.id)
+                return@withContext Result.success(existing)
+            }
+            if (isDictionaryComplete(pack.id, dao)) {
+                val existing = (dao.countEntries(pack.id) - 1).coerceAtLeast(0)
+                onProgress("${pack.displayName} ready ($existing entries)")
+                return@withContext Result.success(existing)
+            }
+            val inserted = when (pack) {
+                EnglishDictionaryPack.WEBSTER_1828 -> downloadWebster1828(dao, onProgress)
+                EnglishDictionaryPack.MODERN_WORDSET -> downloadWordsetEnglish(dao, onProgress)
+                EnglishDictionaryPack.CONCISE_GCIDE -> downloadGcideEnglish(dao, onProgress)
+                EnglishDictionaryPack.ONLINE_MODERN -> 0
+            }
+            if (inserted > 0) {
+                dao.insertEntry(
+                    LanguageDictEntryEntity(
+                        dictKey = pack.id,
+                        headword = COMPLETE_MARKER_HEADWORD,
+                        reading = "",
+                        definition = "complete",
+                    )
+                )
+            }
+            Result.success(inserted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun downloadWordsetEnglish(
+        dao: LanguageDictionaryDao,
+        onProgress: (String) -> Unit,
+    ): Int {
+        val shards = ('a'..'z').map { "$it.json" } + "misc.json"
+        var clearedExisting = false
+        var totalInserted = 0
+        val batch = ArrayList<LanguageDictEntryEntity>(1500)
+
+        try {
+            dao.deleteDictionary(EnglishDictionaryPack.MODERN_WORDSET.id)
+            clearedExisting = true
+            for ((idx, shard) in shards.withIndex()) {
+                val label = shard.removeSuffix(".json").uppercase()
+                onProgress("Modern English ($label • ${idx + 1}/${shards.size})...")
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = openConnection("$WORDSET_BASE_URL$shard", readTimeoutMs = 30000)
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8), 65536).use {
+                        it.readText()
+                    }
+                    val parsed = parseWordsetJson(body)
+                    for (entry in parsed) {
+                        batch.add(entry)
+                        if (batch.size >= 1500) {
+                            dao.insertEntries(batch)
+                            totalInserted += batch.size
+                            batch.clear()
+                        }
+                    }
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+            if (batch.isNotEmpty()) {
+                dao.insertEntries(batch)
+                totalInserted += batch.size
+                batch.clear()
+            }
+        } catch (t: Throwable) {
+            if (clearedExisting) cleanupPartialImport(EnglishDictionaryPack.MODERN_WORDSET.id, dao)
+            throw t
+        }
+        onProgress("Modern English ready ($totalInserted words)")
+        return totalInserted
+    }
+
+    internal fun parseWordsetJson(rawJson: String): List<LanguageDictEntryEntity> {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
+        val result = ArrayList<LanguageDictEntryEntity>(root.size)
+        for ((key, value) in root) {
+            val obj = runCatching { value.jsonObject }.getOrNull() ?: continue
+            val word = obj["word"]?.jsonPrimitive?.content?.trim()?.ifBlank { key } ?: key
+            val meanings = obj["meanings"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: continue
+            if (meanings.isEmpty()) continue
+
+            val parts = mutableListOf<String>()
+            for (mElem in meanings.take(3)) {
+                val mObj = runCatching { mElem.jsonObject }.getOrNull() ?: continue
+                val def = mObj["def"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (def.isBlank()) continue
+                val pos = mObj["speech_part"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val example = mObj["example"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val line = buildString {
+                    if (pos.isNotBlank()) append("($pos) ")
+                    append(def)
+                    if (example.isNotBlank() && parts.isEmpty()) {
+                        append("\n  \"$example\"")
+                    }
+                }
+                parts.add(line)
+            }
+            if (parts.isEmpty()) continue
+            result.add(
+                LanguageDictEntryEntity(
+                    dictKey = EnglishDictionaryPack.MODERN_WORDSET.id,
+                    headword = word.lowercase(),
+                    reading = "",
+                    definition = parts.joinToString("\n").take(750),
+                )
+            )
+        }
+        return result
+    }
+
+    private suspend fun downloadGcideEnglish(
+        dao: LanguageDictionaryDao,
+        onProgress: (String) -> Unit,
+    ): Int {
+        onProgress("Downloading Classic Literary English...")
+        var conn: HttpURLConnection? = null
+        var clearedExisting = false
+        var inserted = 0
+        val batch = ArrayList<LanguageDictEntryEntity>(1500)
+        var currentWord: String? = null
+        val currentSenses = mutableListOf<String>()
+
+        suspend fun flushWord() {
+            val w = currentWord ?: return
+            if (currentSenses.isNotEmpty()) {
+                batch.add(
+                    LanguageDictEntryEntity(
+                        dictKey = EnglishDictionaryPack.CONCISE_GCIDE.id,
+                        headword = w,
+                        reading = "",
+                        definition = currentSenses.take(3).joinToString("\n").take(750),
+                    )
+                )
+                if (batch.size >= 1500) {
+                    dao.insertEntries(batch)
+                    inserted += batch.size
+                    batch.clear()
+                    if (inserted % 9000 == 0) {
+                        onProgress("Indexing Literary English... $inserted words")
+                    }
+                }
+            }
+            currentWord = null
+            currentSenses.clear()
+        }
+
+        try {
+            conn = openConnection(GCIDE_CSV_URL, readTimeoutMs = 45000)
+            dao.deleteDictionary(EnglishDictionaryPack.CONCISE_GCIDE.id)
+            clearedExisting = true
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8), 65536).use { reader ->
+                val record = StringBuilder()
+                var insideQuotes = false
+                var isHeader = true
+                var line = reader.readLine()
+                while (line != null) {
+                    if (record.isNotEmpty()) record.append('\n')
+                    record.append(line)
+                    var i = 0
+                    while (i < line.length) {
+                        if (line[i] == '"') {
+                            if (i + 1 < line.length && line[i + 1] == '"') i++ else insideQuotes = !insideQuotes
+                        }
+                        i++
+                    }
+                    if (!insideQuotes) {
+                        if (isHeader) {
+                            isHeader = false
+                        } else {
+                            parseGcideCsvRow(record.toString())?.let { (hw, sense) ->
+                                if (currentWord != null && currentWord != hw) flushWord()
+                                currentWord = hw
+                                if (currentSenses.size < 3 && sense !in currentSenses) {
+                                    currentSenses.add(sense)
+                                }
+                            }
+                        }
+                        record.clear()
+                    }
+                    line = reader.readLine()
+                }
+                if (record.isNotEmpty() && !isHeader) {
+                    parseGcideCsvRow(record.toString())?.let { (hw, sense) ->
+                        if (currentWord != null && currentWord != hw) flushWord()
+                        currentWord = hw
+                        if (currentSenses.size < 3 && sense !in currentSenses) currentSenses.add(sense)
+                    }
+                }
+            }
+            flushWord()
+            if (batch.isNotEmpty()) {
+                dao.insertEntries(batch)
+                inserted += batch.size
+                batch.clear()
+            }
+        } catch (t: Throwable) {
+            if (clearedExisting) cleanupPartialImport(EnglishDictionaryPack.CONCISE_GCIDE.id, dao)
+            throw t
+        } finally {
+            conn?.disconnect()
+        }
+        onProgress("Literary English ready ($inserted words)")
+        return inserted
+    }
+
+    internal fun parseGcideCsvRow(row: String): Pair<String, String>? {
+        val fields = splitCsvFields(row)
+        if (fields.size < 3) return null
+        val word = fields[0].trim()
+        val pos = fields[1].trim()
+        val def = fields[2].trim().replace(Regex("""\s+"""), " ")
+        if (word.isBlank() || def.isBlank()) return null
+        val formatted = if (pos.isNotBlank()) "($pos) $def" else def
+        return word.lowercase() to formatted.take(280)
+    }
+
+    private fun splitCsvFields(row: String): List<String> {
+        if (row.isBlank()) return emptyList()
+        val fields = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < row.length) {
+            val ch = row[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < row.length && row[i + 1] == '"') {
+                        cur.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == ',' && !inQuotes -> {
+                    fields.add(cur.toString())
+                    cur.clear()
+                }
+                else -> cur.append(ch)
+            }
+            i++
+        }
+        fields.add(cur.toString())
+        return fields
     }
 
     private suspend fun cleanupPartialImport(dictKey: String, dao: LanguageDictionaryDao) {
@@ -681,8 +953,8 @@ object LanguageDictionaryService {
 
     /**
      * Looks up the word or character at [charIndex] inside [text] for [language].
-     * Uses offline SQLite first (with longest-match CJK compound matching & English 1828 stemming),
-     * then falls back to online bilingual translation (automatically cached offline in SQLite).
+     * For English, searches across all installed English packs (Webster's 1828, Modern English,
+     * Classic Literary, and optional Live Modern Online) and ranks [preferredEnglishDictId] first.
      */
     suspend fun lookupAtOffset(
         text: String,
@@ -690,15 +962,167 @@ object LanguageDictionaryService {
         language: GospelLanguage,
         dao: LanguageDictionaryDao,
         englishVersePreview: String? = null,
+        preferredEnglishDictId: String = EnglishDictionaryPack.WEBSTER_1828.id,
+        onlineEnglishEnabled: Boolean = false,
     ): WordLookupResult? = withContext(Dispatchers.IO) {
         if (text.isBlank()) return@withContext null
         val safeIdx = charIndex.coerceIn(0, text.lastIndex)
 
         if (language.isCjkNoSpaces) {
             return@withContext lookupCjk(text, safeIdx, language, dao, englishVersePreview)
+        } else if (language == GospelLanguage.ENG) {
+            return@withContext lookupEnglishMultiDict(
+                text = text,
+                charIndex = safeIdx,
+                dao = dao,
+                preferredDictId = preferredEnglishDictId,
+                onlineEnabled = onlineEnglishEnabled,
+            )
         } else {
             return@withContext lookupSpaceDelimited(text, safeIdx, language, dao, englishVersePreview)
         }
+    }
+
+    private suspend fun lookupEnglishMultiDict(
+        text: String,
+        charIndex: Int,
+        dao: LanguageDictionaryDao,
+        preferredDictId: String,
+        onlineEnabled: Boolean,
+    ): WordLookupResult? {
+        val rawWord = extractWordAt(text, charIndex) ?: return null
+        val normalized = rawWord.lowercase()
+        val candidates = buildWordCandidates(normalized, GospelLanguage.ENG)
+
+        val hitsByDict = LinkedHashMap<String, DictionaryHit>()
+        val packsToCheck = EnglishDictionaryPack.entries
+        for (pack in packsToCheck) {
+            for (cand in candidates) {
+                val rows = dao.lookupExact(pack.id, cand)
+                if (rows.isNotEmpty()) {
+                    val merged = mergeEntries(rows)
+                    hitsByDict[pack.id] = DictionaryHit(
+                        dictId = pack.id,
+                        shortLabel = pack.shortLabel,
+                        sourceLabel = pack.displayName,
+                        headword = if (pack == EnglishDictionaryPack.WEBSTER_1828) {
+                            merged.headword.uppercase()
+                        } else {
+                            merged.headword
+                        },
+                        reading = merged.reading,
+                        definition = merged.definition,
+                    )
+                    break
+                }
+            }
+        }
+
+        // Fetch live online modern definition if enabled and either preferred or nothing offline matched
+        val needOnlineFetch = onlineEnabled &&
+            (EnglishDictionaryPack.ONLINE_MODERN.id !in hitsByDict) &&
+            (hitsByDict.isEmpty() || preferredDictId == EnglishDictionaryPack.ONLINE_MODERN.id)
+
+        if (needOnlineFetch) {
+            fetchOnlineModernEnglishAndCache(normalized, dao)?.let { hit ->
+                hitsByDict[hit.dictId] = hit
+            }
+        }
+
+        val orderedHits = hitsByDict.values.sortedWith(
+            compareBy<DictionaryHit> { if (it.dictId == preferredDictId) 0 else 1 }
+                .thenBy { EnglishDictionaryPack.fromId(it.dictId)?.ordinal ?: 99 }
+        )
+
+        if (orderedHits.isNotEmpty()) {
+            val primary = orderedHits.first()
+            return WordLookupResult(
+                query = rawWord,
+                headword = primary.headword,
+                reading = primary.reading,
+                definition = primary.definition,
+                sourceLabel = primary.sourceLabel,
+                hits = orderedHits,
+            )
+        }
+
+        val fallbackLabel = EnglishDictionaryPack.fromId(preferredDictId)?.displayName
+            ?: EnglishDictionaryPack.WEBSTER_1828.displayName
+        return WordLookupResult(
+            query = rawWord,
+            headword = rawWord,
+            definition = "No entry found for \"$rawWord\".",
+            sourceLabel = fallbackLabel,
+            notFound = true,
+        )
+    }
+
+    private suspend fun fetchOnlineModernEnglishAndCache(
+        word: String,
+        dao: LanguageDictionaryDao,
+    ): DictionaryHit? {
+        val parsed = withTimeoutOrNull(5000L) {
+            runCatching {
+                var conn: HttpURLConnection? = null
+                try {
+                    val encoded = URLEncoder.encode(word, "UTF-8")
+                    conn = openConnection("https://api.dictionaryapi.dev/api/v2/entries/en/$encoded", readTimeoutMs = 4500)
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    parseFreeDictionaryApiJson(body)
+                } finally {
+                    conn?.disconnect()
+                }
+            }.getOrNull()
+        } ?: return null
+
+        val (headword, def) = parsed
+        runCatching {
+            dao.insertEntry(
+                LanguageDictEntryEntity(
+                    dictKey = EnglishDictionaryPack.ONLINE_MODERN.id,
+                    headword = word,
+                    reading = "",
+                    definition = def,
+                )
+            )
+        }
+        return DictionaryHit(
+            dictId = EnglishDictionaryPack.ONLINE_MODERN.id,
+            shortLabel = EnglishDictionaryPack.ONLINE_MODERN.shortLabel,
+            sourceLabel = EnglishDictionaryPack.ONLINE_MODERN.displayName,
+            headword = headword.ifBlank { word },
+            definition = def,
+        )
+    }
+
+    internal fun parseFreeDictionaryApiJson(rawJson: String): Pair<String, String>? {
+        val arr = runCatching { json.parseToJsonElement(rawJson).jsonArray }.getOrNull() ?: return null
+        val first = arr.firstOrNull()?.let { runCatching { it.jsonObject }.getOrNull() } ?: return null
+        val word = first["word"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val phonetic = first["phonetic"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val meanings = first["meanings"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: return null
+
+        val lines = mutableListOf<String>()
+        if (phonetic.isNotBlank()) lines.add(phonetic)
+
+        for (mElem in meanings.take(3)) {
+            val mObj = runCatching { mElem.jsonObject }.getOrNull() ?: continue
+            val pos = mObj["partOfSpeech"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val defs = mObj["definitions"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: continue
+            val firstDefObj = defs.firstOrNull()?.let { runCatching { it.jsonObject }.getOrNull() } ?: continue
+            val defText = firstDefObj["definition"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (defText.isBlank()) continue
+            val example = firstDefObj["example"]?.jsonPrimitive?.content?.trim().orEmpty()
+            lines.add(
+                buildString {
+                    if (pos.isNotBlank()) append("($pos) ")
+                    append(defText)
+                    if (example.isNotBlank() && lines.size <= 2) append("\n  \"$example\"")
+                }
+            )
+        }
+        if (lines.isEmpty()) return null
+        return word to lines.joinToString("\n").take(750)
     }
 
     private suspend fun lookupCjk(

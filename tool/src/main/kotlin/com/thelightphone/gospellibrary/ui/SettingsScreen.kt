@@ -22,9 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.GospelRepository
+import com.thelightphone.gospellibrary.data.GospelWifiTransferServer
 import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.model.BibleTranslation
+import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HomeShortcut
 import com.thelightphone.gospellibrary.model.ReaderPageMode
@@ -65,10 +68,15 @@ class SettingsViewModel(
     val activeLanguageCode: StateFlow<String> = _activeLanguageCode.asStateFlow()
 
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
+    val paragraphMode: StateFlow<Boolean> = repository.paragraphMode
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
     val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
     val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
     val bookmarkOnLeft: StateFlow<Boolean> = repository.bookmarkOnLeft
+    val globalEnglishDict: StateFlow<EnglishDictionaryPack> = repository.globalEnglishDict
+    val onlineEnglishDictEnabled: StateFlow<Boolean> = repository.onlineEnglishDictEnabled
+    val dictOverrides: StateFlow<Map<String, String>> = repository.dictOverrides
+    val englishDictCounts: StateFlow<Map<String, Int>> = repository.englishDictCounts
     val homeShortcut1: StateFlow<HomeShortcut> = repository.homeShortcut1
     val homeShortcut2: StateFlow<HomeShortcut> = repository.homeShortcut2
     val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
@@ -85,12 +93,23 @@ class SettingsViewModel(
     private val _errorText = MutableStateFlow<String?>(null)
     val errorText: StateFlow<String?> = _errorText.asStateFlow()
 
+    private var wifiServer: GospelWifiTransferServer? = null
+    private val _wifiServerUrl = MutableStateFlow<String?>(null)
+    val wifiServerUrl: StateFlow<String?> = _wifiServerUrl.asStateFlow()
+
+    private val _wifiServerError = MutableStateFlow<String?>(null)
+    val wifiServerError: StateFlow<String?> = _wifiServerError.asStateFlow()
+
+    private val _wifiEvents = MutableStateFlow<List<String>>(emptyList())
+    val wifiEvents: StateFlow<List<String>> = _wifiEvents.asStateFlow()
+
     private var languagesJob: Job? = null
     private var activeLangJob: Job? = null
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         repository.refreshDownloadedBibleTranslations()
+        viewModelScope.launch { repository.refreshEnglishDictCounts() }
 
         languagesJob?.cancel()
         languagesJob = viewModelScope.launch {
@@ -105,6 +124,93 @@ class SettingsViewModel(
                 _activeLanguageCode.value = code
             }
         }
+    }
+
+    override fun onCleared() {
+        stopWifiBackupServer()
+        super.onCleared()
+    }
+
+    fun toggleWifiBackupServer() {
+        if (_wifiServerUrl.value != null) {
+            stopWifiBackupServer()
+        } else {
+            _wifiServerError.value = null
+            val server = GospelWifiTransferServer(repository) { msg ->
+                _wifiEvents.value = (listOf(msg) + _wifiEvents.value).take(5)
+            }
+            val started = server.start()
+            started.onSuccess { url ->
+                wifiServer = server
+                _wifiServerUrl.value = url
+            }.onFailure { err ->
+                server.stop()
+                _wifiServerError.value = err.message ?: "Unable to start Wi-Fi backup server."
+            }
+        }
+    }
+
+    fun stopWifiBackupServer() {
+        wifiServer?.stop()
+        wifiServer = null
+        _wifiServerUrl.value = null
+    }
+
+    fun toggleParagraphMode() {
+        repository.toggleParagraphMode()
+    }
+
+    fun downloadEnglishPack(pack: EnglishDictionaryPack) {
+        if (_busyKey.value != null) return
+        viewModelScope.launch {
+            _busyKey.value = "eng:${pack.id}"
+            _errorText.value = null
+            _progressText.value = "Preparing ${pack.displayName}..."
+            try {
+                val result = repository.downloadEnglishDictionaryPack(pack) { progress ->
+                    _progressText.value = progress
+                }
+                result.onFailure {
+                    _errorText.value = "Couldn't download ${pack.displayName}. Check Wi-Fi/internet and try again."
+                }
+            } finally {
+                _busyKey.value = null
+                _progressText.value = null
+            }
+        }
+    }
+
+    fun removeEnglishPack(pack: EnglishDictionaryPack) {
+        if (_busyKey.value != null) return
+        viewModelScope.launch {
+            _busyKey.value = "remove:eng:${pack.id}"
+            _errorText.value = null
+            _progressText.value = "Removing ${pack.displayName}..."
+            try {
+                repository.removeEnglishDictionaryPack(pack)
+            } finally {
+                _busyKey.value = null
+                _progressText.value = null
+            }
+        }
+    }
+
+    fun selectGlobalEnglishDict(pack: EnglishDictionaryPack) {
+        repository.setGlobalEnglishDict(pack)
+    }
+
+    fun cycleVolumeFavoriteDict(scopeKey: String) {
+        val counts = englishDictCounts.value
+        val onlineOn = onlineEnglishDictEnabled.value
+        val available = EnglishDictionaryPack.entries.filter { pack ->
+            if (pack.isOnline) onlineOn else (counts[pack.id] ?: 0) > 0
+        }.ifEmpty { EnglishDictionaryPack.entries }
+
+        // Cycle: null (Default) -> available[0] -> available[1] -> ... -> null
+        val options: List<String?> = listOf(null) + available.map { it.id }
+        val current = dictOverrides.value[scopeKey]
+        val nextIdx = (options.indexOf(current) + 1) % options.size
+        repository.setDictOverride(scopeKey, options[nextIdx])
     }
 
     fun downloadEnglish1828() {
@@ -327,10 +433,18 @@ class SettingsScreen(
         val downloadedLanguages by viewModel.downloadedLanguages.collectAsState()
         val activeLanguageCode by viewModel.activeLanguageCode.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
+        val paragraphMode by viewModel.paragraphMode.collectAsState()
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
         val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
         val bookmarkOnLeft by viewModel.bookmarkOnLeft.collectAsState()
+        val globalEnglishDict by viewModel.globalEnglishDict.collectAsState()
+        val onlineEnglishDictEnabled by viewModel.onlineEnglishDictEnabled.collectAsState()
+        val dictOverrides by viewModel.dictOverrides.collectAsState()
+        val englishDictCounts by viewModel.englishDictCounts.collectAsState()
+        val wifiServerUrl by viewModel.wifiServerUrl.collectAsState()
+        val wifiServerError by viewModel.wifiServerError.collectAsState()
+        val wifiEvents by viewModel.wifiEvents.collectAsState()
         val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
         val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
         val downloadedBibleTranslations by viewModel.downloadedBibleTranslations.collectAsState()
@@ -471,6 +585,43 @@ class SettingsScreen(
                                 label = pageMode.chipLabel,
                                 highlighted = pageMode == ReaderPageMode.PAGED,
                                 onClick = { viewModel.togglePageMode() }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable { viewModel.toggleParagraphMode() }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = if (paragraphMode) "Paragraph Mode: ON" else "Paragraph Mode: OFF",
+                                    variant = LightTextVariant.Subheading
+                                )
+                                LightText(
+                                    text = if (paragraphMode) {
+                                        "Scriptures & talks flow in readable paragraphs with inline verse numbers. Also toggleable from single-tap reader screen."
+                                    } else {
+                                        "Classic verse-by-verse layout. Turn ON for flowing paragraphs (also on single-tap reader screen)."
+                                    },
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = if (paragraphMode) "ON" else "OFF",
+                                highlighted = paragraphMode,
+                                onClick = { viewModel.toggleParagraphMode() }
                             )
                         }
 
@@ -626,21 +777,57 @@ class SettingsScreen(
                                 .padding(end = rightPad, bottom = 18.dp)
                                 .border(
                                     width = 1.dp,
-                                    color = LightThemeTokens.colors.content.copy(alpha = 0.35f),
+                                    color = LightThemeTokens.colors.content.copy(
+                                        alpha = if (wifiServerUrl != null) 0.9f else 0.4f
+                                    ),
                                     shape = RoundedCornerShape(4.dp)
                                 )
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
                         ) {
-                            LightText(
-                                text = "USB Dashboard & Cloud Backup",
-                                variant = LightTextVariant.Detail,
-                            )
-                            LightText(
-                                text = "Notes & bookmarks auto-mirror for LightOS Cloud Backups and USB Dashboard (Export ZIP or drop JSON into Import).",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    LightText(
+                                        text = "Backup & Transfer (Wi-Fi / USB)",
+                                        variant = LightTextVariant.Subheading,
+                                    )
+                                    LightText(
+                                        text = if (wifiServerUrl != null) {
+                                            "Open $wifiServerUrl in a browser on the same Wi-Fi to export or restore all notes, bookmarks, highlights, progress & dictionaries."
+                                        } else {
+                                            "Export a portable .zip backup or upload/restore notes & settings when switching to another Gospel Library build. Also works via USB Dashboard."
+                                        },
+                                        variant = LightTextVariant.Detail,
+                                        lighten = wifiServerUrl == null,
+                                        modifier = Modifier.padding(top = 3.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                SettingsActionPill(
+                                    label = if (wifiServerUrl != null) "Stop" else "Wi-Fi",
+                                    highlighted = wifiServerUrl != null,
+                                    onClick = { viewModel.toggleWifiBackupServer() },
+                                )
+                            }
+                            wifiServerError?.let { err ->
+                                LightText(
+                                    text = err,
+                                    variant = LightTextVariant.Detail,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            if (wifiEvents.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                wifiEvents.take(3).forEach { ev ->
+                                    LightText(
+                                        text = "• $ev",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                }
+                            }
                         }
 
                         // HOME SHORTCUTS (Customizable rows on Home screen)
@@ -702,72 +889,140 @@ class SettingsScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        // 2. ENGLISH STUDY DICTIONARY (Webster's 1828)
+                        // 2. ENGLISH STUDY DICTIONARIES & PER-VOLUME FAVORITES
                         LightText(
-                            text = "ENGLISH STUDY DICTIONARY",
+                            text = "ENGLISH STUDY DICTIONARIES",
                             variant = LightTextVariant.Detail,
                             lighten = true,
-                            modifier = Modifier.padding(bottom = 8.dp)
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                        LightText(
+                            text = "Download multiple dictionaries and choose a default — or assign different favorites per volume below (or per book while reading).",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = rightPad, bottom = 10.dp)
                         )
 
-                        val eng1828Ready = engEntity?.dictionaryDownloaded == true
-                        val eng1828Busy = busyKey == "eng_1828"
+                        EnglishDictionaryPack.entries.forEach { pack ->
+                            val count = englishDictCounts[pack.id] ?: if (pack == EnglishDictionaryPack.WEBSTER_1828 && engEntity?.dictionaryDownloaded == true) {
+                                engEntity.dictionaryEntryCount
+                            } else {
+                                0
+                            }
+                            val isInstalled = if (pack.isOnline) onlineEnglishDictEnabled else count > 0
+                            val isGlobal = globalEnglishDict == pack
+                            val isPackBusy = busyKey == "eng:${pack.id}" || (pack == EnglishDictionaryPack.WEBSTER_1828 && busyKey == "eng_1828")
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = rightPad, bottom = 20.dp)
-                                .border(
-                                    width = 1.dp,
-                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
-                                    shape = RoundedCornerShape(4.dp)
-                                )
-                                .padding(horizontal = 12.dp, vertical = 12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = rightPad, bottom = 10.dp)
+                                    .border(
+                                        width = 1.dp,
+                                        color = LightThemeTokens.colors.content.copy(
+                                            alpha = if (isGlobal && isInstalled) 0.9f else 0.4f
+                                        ),
+                                        shape = RoundedCornerShape(4.dp)
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    LightText(
-                                        text = "Webster's 1828 Dictionary",
-                                        variant = LightTextVariant.Subheading
-                                    )
-                                    val subtitle = when {
-                                        eng1828Busy -> progressText ?: "Downloading..."
-                                        eng1828Ready -> {
-                                            val countStr = formatEntryCount(engEntity.dictionaryEntryCount)
-                                            "Ready • $countStr entries • Press & hold any English word"
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        LightText(
+                                            text = pack.displayName,
+                                            variant = LightTextVariant.Subheading
+                                        )
+                                        val subtitle = when {
+                                            isPackBusy -> progressText ?: "Downloading..."
+                                            pack.isOnline && isInstalled -> "Enabled • ${formatEntryCount(count)} cached offline"
+                                            isInstalled -> "Ready • ${formatEntryCount(count)} entries"
+                                            else -> "${pack.subtitle} • ${pack.approxSize}"
                                         }
-                                        else -> "Offline historic definitions for press-and-hold scripture lookup."
+                                        LightText(
+                                            text = subtitle,
+                                            variant = LightTextVariant.Detail,
+                                            lighten = !isPackBusy,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        )
                                     }
-                                    LightText(
-                                        text = subtitle,
-                                        variant = LightTextVariant.Detail,
-                                        lighten = !eng1828Busy,
-                                        modifier = Modifier.padding(top = 3.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                if (eng1828Busy) {
-                                    SettingsActionPill(label = "...", highlighted = false, onClick = {})
-                                } else if (eng1828Ready) {
-                                    SettingsActionPill(
-                                        label = "Remove",
-                                        highlighted = false,
-                                        enabled = busyKey == null,
-                                        onClick = { viewModel.removeEnglish1828() }
-                                    )
-                                } else {
-                                    SettingsActionPill(
-                                        label = "Download",
-                                        highlighted = true,
-                                        enabled = busyKey == null,
-                                        onClick = { viewModel.downloadEnglish1828() }
-                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    if (isPackBusy) {
+                                        SettingsActionPill(label = "...", highlighted = false, onClick = {})
+                                    } else if (isInstalled) {
+                                        SettingsActionPill(
+                                            label = if (isGlobal) "Default" else "Use",
+                                            highlighted = isGlobal,
+                                            onClick = { viewModel.selectGlobalEnglishDict(pack) }
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        SettingsActionPill(
+                                            label = if (pack.isOnline) "Off" else "Del",
+                                            highlighted = false,
+                                            enabled = busyKey == null,
+                                            onClick = { viewModel.removeEnglishPack(pack) }
+                                        )
+                                    } else {
+                                        SettingsActionPill(
+                                            label = if (pack.isOnline) "Enable" else "Get",
+                                            highlighted = true,
+                                            enabled = busyKey == null,
+                                            onClick = { viewModel.downloadEnglishPack(pack) }
+                                        )
+                                    }
                                 }
                             }
                         }
+
+                        // PER-VOLUME FAVORITE DICTIONARY SELECTOR
+                        LightText(
+                            text = "FAVORITE DICTIONARY BY VOLUME",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                        )
+                        LightText(
+                            text = "Tap any volume to pick a custom favorite dictionary. For individual books, tap ☆ Book inside the word-lookup card while reading.",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = rightPad, bottom = 8.dp)
+                        )
+
+                        DictionaryScopeHelper.configurableVolumes.forEach { (scopeKey, label) ->
+                            val overrideId = dictOverrides[scopeKey]
+                            val overridePack = EnglishDictionaryPack.fromId(overrideId)
+                            val pillLabel = overridePack?.shortLabel ?: "Default"
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = rightPad, bottom = 8.dp)
+                                    .border(
+                                        width = 1.dp,
+                                        color = LightThemeTokens.colors.content.copy(
+                                            alpha = if (overridePack != null) 0.85f else 0.35f
+                                        ),
+                                        shape = RoundedCornerShape(4.dp)
+                                    )
+                                    .lightClickable { viewModel.cycleVolumeFavoriteDict(scopeKey) }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LightText(
+                                    text = label,
+                                    variant = LightTextVariant.Paragraph,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SettingsActionPill(
+                                    label = pillLabel,
+                                    highlighted = overridePack != null,
+                                    onClick = { viewModel.cycleVolumeFavoriteDict(scopeKey) },
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
 
                         // 3. BIBLE TRANSLATIONS (Old & New Testament)
                         LightText(

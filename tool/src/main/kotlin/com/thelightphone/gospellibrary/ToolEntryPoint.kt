@@ -47,13 +47,24 @@ val gospelExportStudyJob: LightJobHandler = { ctx, _ ->
     )
     val bookmarks = repo.getAllBookmarksSync()
     val notes = repo.getAllNotesSync()
-    val zipBytes = GospelStudyBackup.exportStudyZipBytes(bookmarks, notes)
+    val highlights = repo.getAllHighlightsSync()
+    val lastRead = repo.getLastReadSync()
+    val settings = repo.getPortableSettingsSync()
+    val studyBooksDir = GospelStudyBackup.studyBooksDir(ctx.filesDir)
+    val zipBytes = GospelStudyBackup.exportStudyZipBytes(
+        bookmarks = bookmarks,
+        notes = notes,
+        highlights = highlights,
+        lastRead = lastRead,
+        settings = settings,
+        studyBooksDir = studyBooksDir,
+    )
     val dateStamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-    val fileName = "GospelLibrary-StudyBackup-$dateStamp.zip"
+    val fileName = "GospelLibrary-FullBackup-$dateStamp.zip"
     ctx.fileShare.writeBytes("$GOSPEL_EXPORT_JOB_KEY/$fileName", zipBytes)
     LightJobResult.Success(
         outputFilePath = fileName,
-        message = "Exported ${notes.size} notes and ${bookmarks.size} bookmarks.",
+        message = "Exported ${notes.size} notes, ${bookmarks.size} bookmarks, and ${settings.size} settings.",
     )
 }
 

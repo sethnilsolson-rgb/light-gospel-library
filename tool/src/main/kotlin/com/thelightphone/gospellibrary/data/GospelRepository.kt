@@ -4,6 +4,7 @@ import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.ConferenceTalkEntity
 import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
+import com.thelightphone.gospellibrary.db.HighlightEntity
 import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.db.SyncedHandbookChapterEntity
@@ -15,6 +16,8 @@ import com.thelightphone.gospellibrary.model.ConferenceSessionGroup
 import com.thelightphone.gospellibrary.model.ConferenceTalk
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentType
+import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HandbookChapterItem
 import com.thelightphone.gospellibrary.model.HomeShortcut
@@ -82,9 +85,16 @@ class GospelRepository(
     private val userModifiedWheelSensitivity = AtomicBoolean(false)
     private val userModifiedWheelAcceleration = AtomicBoolean(false)
     private val userModifiedBookmarkOnLeft = AtomicBoolean(false)
+    private val userModifiedParagraphMode = AtomicBoolean(false)
+    private val userModifiedGlobalEnglishDict = AtomicBoolean(false)
+    private val userModifiedOnlineEnglishDict = AtomicBoolean(false)
+    private val userModifiedDictOverrides = AtomicBoolean(false)
 
     private val _pageMode = MutableStateFlow(ReaderPageMode.SCROLL)
     val pageMode: StateFlow<ReaderPageMode> = _pageMode.asStateFlow()
+
+    private val _paragraphMode = MutableStateFlow(false)
+    val paragraphMode: StateFlow<Boolean> = _paragraphMode.asStateFlow()
 
     private val _fontSize = MutableStateFlow(ReaderFontSize.REGULAR)
     val fontSize: StateFlow<ReaderFontSize> = _fontSize.asStateFlow()
@@ -100,6 +110,18 @@ class GospelRepository(
 
     private val _bookmarkOnLeft = MutableStateFlow(true)
     val bookmarkOnLeft: StateFlow<Boolean> = _bookmarkOnLeft.asStateFlow()
+
+    private val _globalEnglishDict = MutableStateFlow(EnglishDictionaryPack.WEBSTER_1828)
+    val globalEnglishDict: StateFlow<EnglishDictionaryPack> = _globalEnglishDict.asStateFlow()
+
+    private val _onlineEnglishDictEnabled = MutableStateFlow(false)
+    val onlineEnglishDictEnabled: StateFlow<Boolean> = _onlineEnglishDictEnabled.asStateFlow()
+
+    private val _dictOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
+    val dictOverrides: StateFlow<Map<String, String>> = _dictOverrides.asStateFlow()
+
+    private val _englishDictCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val englishDictCounts: StateFlow<Map<String, Int>> = _englishDictCounts.asStateFlow()
 
     private val _homeShortcut1 = MutableStateFlow(HomeShortcut.DEFAULT_PRIMARY)
     val homeShortcut1: StateFlow<HomeShortcut> = _homeShortcut1.asStateFlow()
@@ -129,6 +151,7 @@ class GospelRepository(
             _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
             refreshDownloadedBibleTranslations()
             loadReaderPrefsFromDisk()
+            refreshEnglishDictCounts()
         }
     }
 
@@ -140,6 +163,7 @@ class GospelRepository(
                 _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
                 refreshDownloadedBibleTranslations()
                 loadReaderPrefsFromDisk()
+                refreshEnglishDictCounts()
             }
         }
     }
@@ -151,25 +175,29 @@ class GospelRepository(
         synchronized(prefsLock) {
             if (!file.isFile) return
             runCatching {
+                val loadedOverrides = LinkedHashMap<String, String>()
                 file.readLines(Charsets.UTF_8).forEach { line ->
                     val idx = line.indexOf('=')
                     if (idx > 0) {
                         val key = line.substring(0, idx).trim()
                         val value = line.substring(idx + 1)
-                        when (key) {
-                            "pageMode" -> if (!userModifiedPageMode.get()) {
+                        when {
+                            key == "pageMode" -> if (!userModifiedPageMode.get()) {
                                 _pageMode.value = ReaderPageMode.fromName(value.trim())
                             }
-                            "fontSize" -> if (!userModifiedFontSize.get()) {
+                            key == "paragraphMode" -> if (!userModifiedParagraphMode.get()) {
+                                _paragraphMode.value = value.trim().lowercase() == "true"
+                            }
+                            key == "fontSize" -> if (!userModifiedFontSize.get()) {
                                 _fontSize.value = ReaderFontSize.fromName(value.trim())
                             }
-                            "homeShortcut1" -> if (!userModifiedShortcut1.get()) {
+                            key == "homeShortcut1" -> if (!userModifiedShortcut1.get()) {
                                 _homeShortcut1.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_PRIMARY)
                             }
-                            "homeShortcut2" -> if (!userModifiedShortcut2.get()) {
+                            key == "homeShortcut2" -> if (!userModifiedShortcut2.get()) {
                                 _homeShortcut2.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_SECONDARY)
                             }
-                            "bibleTranslation" -> if (!userModifiedBibleTranslation.get()) {
+                            key == "bibleTranslation" -> if (!userModifiedBibleTranslation.get()) {
                                 val parsed = BibleTranslation.fromId(value)
                                 _activeBibleTranslation.value =
                                     if (BibleTranslationService.isDownloaded(appFilesDir, parsed)) {
@@ -178,20 +206,36 @@ class GospelRepository(
                                         BibleTranslation.KJV
                                     }
                             }
-                            "wheelControlsEnabled" -> if (!userModifiedWheelControls.get()) {
+                            key == "wheelControlsEnabled" -> if (!userModifiedWheelControls.get()) {
                                 _wheelControlsEnabled.value = value.trim().lowercase() != "false"
                             }
-                            "wheelSensitivity" -> if (!userModifiedWheelSensitivity.get()) {
+                            key == "wheelSensitivity" -> if (!userModifiedWheelSensitivity.get()) {
                                 _wheelSensitivity.value = WheelSensitivity.fromName(value)
                             }
-                            "wheelSpinAcceleration" -> if (!userModifiedWheelAcceleration.get()) {
+                            key == "wheelSpinAcceleration" -> if (!userModifiedWheelAcceleration.get()) {
                                 _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
                             }
-                            "bookmarkOnLeft" -> if (!userModifiedBookmarkOnLeft.get()) {
+                            key == "bookmarkOnLeft" -> if (!userModifiedBookmarkOnLeft.get()) {
                                 _bookmarkOnLeft.value = value.trim().lowercase() != "false"
+                            }
+                            key == "globalEnglishDict" -> if (!userModifiedGlobalEnglishDict.get()) {
+                                EnglishDictionaryPack.fromId(value)?.let { _globalEnglishDict.value = it }
+                            }
+                            key == "onlineEnglishDictEnabled" -> if (!userModifiedOnlineEnglishDict.get()) {
+                                _onlineEnglishDictEnabled.value = value.trim().lowercase() == "true"
+                            }
+                            key.startsWith("dictOverride.") -> {
+                                val scopeKey = key.removePrefix("dictOverride.").trim()
+                                val dictId = value.trim()
+                                if (scopeKey.isNotBlank() && dictId.isNotBlank()) {
+                                    loadedOverrides[scopeKey] = dictId
+                                }
                             }
                         }
                     }
+                }
+                if (!userModifiedDictOverrides.get() && loadedOverrides.isNotEmpty()) {
+                    _dictOverrides.value = loadedOverrides
                 }
             }
         }
@@ -199,6 +243,7 @@ class GospelRepository(
 
     private fun saveReaderPrefsToDisk(
         mode: ReaderPageMode,
+        paragraphMode: Boolean,
         size: ReaderFontSize,
         shortcut1: HomeShortcut,
         shortcut2: HomeShortcut,
@@ -207,6 +252,9 @@ class GospelRepository(
         wheelSens: WheelSensitivity,
         wheelAccel: Boolean,
         bookmarkLeft: Boolean,
+        globalDict: EnglishDictionaryPack,
+        onlineDictEnabled: Boolean,
+        dictOverrides: Map<String, String>,
     ) {
         val file = prefsFile() ?: return
         synchronized(prefsLock) {
@@ -215,6 +263,7 @@ class GospelRepository(
                 file.writeText(
                     buildString {
                         append("pageMode=").append(mode.name).append('\n')
+                        append("paragraphMode=").append(paragraphMode).append('\n')
                         append("fontSize=").append(size.name).append('\n')
                         append("homeShortcut1=").append(shortcut1.serialize()).append('\n')
                         append("homeShortcut2=").append(shortcut2.serialize()).append('\n')
@@ -223,6 +272,13 @@ class GospelRepository(
                         append("wheelSensitivity=").append(wheelSens.name).append('\n')
                         append("wheelSpinAcceleration=").append(wheelAccel).append('\n')
                         append("bookmarkOnLeft=").append(bookmarkLeft).append('\n')
+                        append("globalEnglishDict=").append(globalDict.id).append('\n')
+                        append("onlineEnglishDictEnabled=").append(onlineDictEnabled).append('\n')
+                        dictOverrides.forEach { (scopeKey, dictId) ->
+                            if (scopeKey.isNotBlank() && dictId.isNotBlank()) {
+                                append("dictOverride.").append(scopeKey).append('=').append(dictId).append('\n')
+                            }
+                        }
                     },
                     Charsets.UTF_8,
                 )
@@ -232,6 +288,7 @@ class GospelRepository(
 
     private fun persistCurrentPrefsAsync() {
         val modeSnapshot = _pageMode.value
+        val paragraphSnapshot = _paragraphMode.value
         val sizeSnapshot = _fontSize.value
         val s1Snapshot = _homeShortcut1.value
         val s2Snapshot = _homeShortcut2.value
@@ -240,19 +297,166 @@ class GospelRepository(
         val sensSnapshot = _wheelSensitivity.value
         val accelSnapshot = _wheelSpinAcceleration.value
         val bookmarkLeftSnapshot = _bookmarkOnLeft.value
+        val globalDictSnapshot = _globalEnglishDict.value
+        val onlineDictSnapshot = _onlineEnglishDictEnabled.value
+        val overridesSnapshot = _dictOverrides.value
         ioScope.launch {
             saveReaderPrefsToDisk(
-                modeSnapshot,
-                sizeSnapshot,
-                s1Snapshot,
-                s2Snapshot,
-                bibleSnapshot,
-                wheelSnapshot,
-                sensSnapshot,
-                accelSnapshot,
-                bookmarkLeftSnapshot,
+                mode = modeSnapshot,
+                paragraphMode = paragraphSnapshot,
+                size = sizeSnapshot,
+                shortcut1 = s1Snapshot,
+                shortcut2 = s2Snapshot,
+                bibleTranslation = bibleSnapshot,
+                wheelControls = wheelSnapshot,
+                wheelSens = sensSnapshot,
+                wheelAccel = accelSnapshot,
+                bookmarkLeft = bookmarkLeftSnapshot,
+                globalDict = globalDictSnapshot,
+                onlineDictEnabled = onlineDictSnapshot,
+                dictOverrides = overridesSnapshot,
             )
+            GospelStudyBackup.syncSharedBackupMirror(this@GospelRepository)
         }
+    }
+
+    fun setParagraphMode(enabled: Boolean) {
+        userModifiedParagraphMode.set(true)
+        _paragraphMode.value = enabled
+        persistCurrentPrefsAsync()
+    }
+
+    fun toggleParagraphMode() {
+        setParagraphMode(!_paragraphMode.value)
+    }
+
+    fun setGlobalEnglishDict(pack: EnglishDictionaryPack) {
+        userModifiedGlobalEnglishDict.set(true)
+        _globalEnglishDict.value = pack
+        if (pack == EnglishDictionaryPack.ONLINE_MODERN) {
+            userModifiedOnlineEnglishDict.set(true)
+            _onlineEnglishDictEnabled.value = true
+        }
+        persistCurrentPrefsAsync()
+    }
+
+    fun setOnlineEnglishDictEnabled(enabled: Boolean) {
+        userModifiedOnlineEnglishDict.set(true)
+        _onlineEnglishDictEnabled.value = enabled
+        persistCurrentPrefsAsync()
+    }
+
+    fun setDictOverride(scopeKey: String, dictId: String?) {
+        userModifiedDictOverrides.set(true)
+        val updated = _dictOverrides.value.toMutableMap()
+        if (dictId.isNullOrBlank()) {
+            updated.remove(scopeKey)
+        } else {
+            updated[scopeKey] = dictId
+            if (dictId == EnglishDictionaryPack.ONLINE_MODERN.id) {
+                userModifiedOnlineEnglishDict.set(true)
+                _onlineEnglishDictEnabled.value = true
+            }
+        }
+        _dictOverrides.value = updated
+        persistCurrentPrefsAsync()
+    }
+
+    fun resolvePreferredEnglishDictId(contentId: String): String =
+        DictionaryScopeHelper.resolvePreferredDictId(
+            contentId = contentId,
+            overrides = _dictOverrides.value,
+            globalDictId = _globalEnglishDict.value.id,
+        )
+
+    fun getPortableSettingsSync(): Map<String, String> = buildMap {
+        put("pageMode", _pageMode.value.name)
+        put("paragraphMode", _paragraphMode.value.toString())
+        put("fontSize", _fontSize.value.name)
+        put("bookmarkOnLeft", _bookmarkOnLeft.value.toString())
+        put("wheelControlsEnabled", _wheelControlsEnabled.value.toString())
+        put("wheelSensitivity", _wheelSensitivity.value.name)
+        put("wheelSpinAcceleration", _wheelSpinAcceleration.value.toString())
+        put("globalEnglishDict", _globalEnglishDict.value.id)
+        put("onlineEnglishDictEnabled", _onlineEnglishDictEnabled.value.toString())
+        _dictOverrides.value.forEach { (scopeKey, dictId) ->
+            put("dictOverride.$scopeKey", dictId)
+        }
+    }
+
+    fun applyPortableSettings(settings: Map<String, String>): Int {
+        if (settings.isEmpty()) return 0
+        var applied = 0
+        val updatedOverrides = _dictOverrides.value.toMutableMap()
+        var overridesChanged = false
+        settings.forEach { (key, value) ->
+            when {
+                key == "pageMode" -> {
+                    userModifiedPageMode.set(true)
+                    _pageMode.value = ReaderPageMode.fromName(value)
+                    applied++
+                }
+                key == "paragraphMode" -> {
+                    userModifiedParagraphMode.set(true)
+                    _paragraphMode.value = value.trim().lowercase() == "true"
+                    applied++
+                }
+                key == "fontSize" -> {
+                    userModifiedFontSize.set(true)
+                    _fontSize.value = ReaderFontSize.fromName(value)
+                    applied++
+                }
+                key == "bookmarkOnLeft" -> {
+                    userModifiedBookmarkOnLeft.set(true)
+                    _bookmarkOnLeft.value = value.trim().lowercase() != "false"
+                    applied++
+                }
+                key == "wheelControlsEnabled" -> {
+                    userModifiedWheelControls.set(true)
+                    _wheelControlsEnabled.value = value.trim().lowercase() != "false"
+                    applied++
+                }
+                key == "wheelSensitivity" -> {
+                    userModifiedWheelSensitivity.set(true)
+                    _wheelSensitivity.value = WheelSensitivity.fromName(value)
+                    applied++
+                }
+                key == "wheelSpinAcceleration" -> {
+                    userModifiedWheelAcceleration.set(true)
+                    _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
+                    applied++
+                }
+                key == "globalEnglishDict" -> {
+                    EnglishDictionaryPack.fromId(value)?.let {
+                        userModifiedGlobalEnglishDict.set(true)
+                        _globalEnglishDict.value = it
+                        applied++
+                    }
+                }
+                key == "onlineEnglishDictEnabled" -> {
+                    userModifiedOnlineEnglishDict.set(true)
+                    _onlineEnglishDictEnabled.value = value.trim().lowercase() == "true"
+                    applied++
+                }
+                key.startsWith("dictOverride.") -> {
+                    val scopeKey = key.removePrefix("dictOverride.").trim()
+                    val dictId = value.trim()
+                    if (scopeKey.isNotBlank() && dictId.isNotBlank()) {
+                        updatedOverrides[scopeKey] = dictId
+                        overridesChanged = true
+                        applied++
+                    }
+                }
+            }
+        }
+        if (overridesChanged) {
+            userModifiedDictOverrides.set(true)
+            _dictOverrides.value = updatedOverrides
+        }
+        if (applied > 0) {
+            persistCurrentPrefsAsync()
+        }
+        return applied
     }
 
     fun setBookmarkOnLeft(onLeft: Boolean) {
@@ -471,7 +675,15 @@ class GospelRepository(
         database.noteDao().getAllNotesSync()
     }
 
-    suspend fun importStudyBackup(dto: GospelStudyBackupDto): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    suspend fun getAllHighlightsSync(): List<HighlightEntity> = withContext(Dispatchers.IO) {
+        database.highlightDao().getAllHighlightsSync()
+    }
+
+    suspend fun getLastReadSync(): LastReadEntity? = withContext(Dispatchers.IO) {
+        database.lastReadDao().getLastReadSync()
+    }
+
+    suspend fun importStudyBackup(dto: GospelStudyBackupDto): GospelStudyImportResult = withContext(Dispatchers.IO) {
         val newBookmarks = GospelStudyBackup.filterNewBookmarks(
             existing = database.bookmarkDao().getAllBookmarksSync(),
             incoming = dto.bookmarks,
@@ -484,7 +696,36 @@ class GospelRepository(
         )
         newNotes.forEach { database.noteDao().insertNote(it) }
 
-        newBookmarks.size to newNotes.size
+        val newHighlights = GospelStudyBackup.filterNewHighlights(
+            existing = database.highlightDao().getAllHighlightsSync(),
+            incoming = dto.highlights,
+        )
+        newHighlights.forEach { database.highlightDao().insertHighlight(it) }
+
+        dto.lastRead?.let { incomingLr ->
+            val currentLr = database.lastReadDao().getLastReadSync()
+            if (currentLr == null || incomingLr.updatedAt > currentLr.updatedAt) {
+                database.lastReadDao().saveLastRead(
+                    LastReadEntity(
+                        contentId = incomingLr.contentId,
+                        title = incomingLr.title,
+                        subtitle = incomingLr.subtitle,
+                        scrollPermille = incomingLr.scrollPermille.coerceIn(0, 1000),
+                        updatedAt = incomingLr.updatedAt,
+                    )
+                )
+            }
+        }
+
+        val settingsRestored = applyPortableSettings(dto.settings)
+
+        GospelStudyImportResult(
+            bookmarksAdded = newBookmarks.size,
+            notesAdded = newNotes.size,
+            highlightsAdded = newHighlights.size,
+            settingsRestored = settingsRestored,
+            filesProcessed = 1,
+        )
     }
 
     private fun syncStudyMirrorAsync() {
@@ -552,48 +793,92 @@ class GospelRepository(
         dao.setActiveLanguage(langCode)
     }
 
+    suspend fun refreshEnglishDictCounts(): Map<String, Int> = withContext(Dispatchers.IO) {
+        val dao = database.languageDictionaryDao()
+        val counts = LinkedHashMap<String, Int>()
+        for (pack in EnglishDictionaryPack.entries) {
+            val raw = dao.countEntries(pack.id)
+            val effective = if (pack.isOnline) {
+                raw
+            } else {
+                val complete = LanguageDictionaryService.isDictionaryComplete(pack.id, dao)
+                if (complete) (raw - 1).coerceAtLeast(0) else 0
+            }
+            counts[pack.id] = effective
+        }
+        _englishDictCounts.value = counts
+        counts
+    }
+
     suspend fun isDictionaryReadyForLanguage(language: GospelLanguage): Boolean = withContext(Dispatchers.IO) {
         val langEntity = database.languageDao().getLanguageSync(language.code)
         if (language == GospelLanguage.ENG) {
+            if (_onlineEnglishDictEnabled.value) return@withContext true
+            val counts = refreshEnglishDictCounts()
             langEntity?.dictionaryDownloaded == true ||
-                LanguageDictionaryService.isDictionaryComplete(
-                    language.dictKey,
-                    database.languageDictionaryDao(),
-                )
+                counts.values.any { it > 0 }
         } else {
             langEntity?.dictionaryDownloaded == true
         }
     }
 
-    suspend fun downloadEnglish1828Dictionary(
+    suspend fun downloadEnglishDictionaryPack(
+        pack: EnglishDictionaryPack,
         onProgress: (String) -> Unit,
     ): Result<Int> = withContext(Dispatchers.IO) {
-        val result = LanguageDictionaryService.downloadOfflineDictionary(
-            language = GospelLanguage.ENG,
+        if (pack == EnglishDictionaryPack.ONLINE_MODERN) {
+            setOnlineEnglishDictEnabled(true)
+            refreshEnglishDictCounts()
+            onProgress("Live Modern Dictionary enabled")
+            return@withContext Result.success(database.languageDictionaryDao().countEntries(pack.id))
+        }
+        val result = LanguageDictionaryService.downloadEnglishPack(
+            pack = pack,
             dao = database.languageDictionaryDao(),
             onProgress = onProgress,
         )
         result.onSuccess { count ->
-            val existing = database.languageDao().getLanguageSync("eng")
-            database.languageDao().upsertLanguage(
-                (existing ?: DownloadedLanguageEntity(langCode = "eng", isActive = true)).copy(
-                    dictionaryDownloaded = true,
-                    dictionaryEntryCount = count,
+            if (pack == EnglishDictionaryPack.WEBSTER_1828) {
+                val existing = database.languageDao().getLanguageSync("eng")
+                database.languageDao().upsertLanguage(
+                    (existing ?: DownloadedLanguageEntity(langCode = "eng", isActive = true)).copy(
+                        dictionaryDownloaded = true,
+                        dictionaryEntryCount = count,
+                    )
                 )
-            )
+            }
+            val counts = refreshEnglishDictCounts()
+            // If no other offline English dictionary is installed yet, default global to this newly downloaded pack
+            val otherInstalled = counts.filterKeys { it != pack.id && it != EnglishDictionaryPack.ONLINE_MODERN.id }.values.any { it > 0 }
+            if (!otherInstalled && !userModifiedGlobalEnglishDict.get()) {
+                setGlobalEnglishDict(pack)
+            }
         }
         result
     }
 
-    suspend fun removeEnglish1828Dictionary() = withContext(Dispatchers.IO) {
-        database.languageDictionaryDao().deleteDictionary(GospelLanguage.ENG.dictKey)
-        val existing = database.languageDao().getLanguageSync("eng")
-        if (existing != null) {
-            database.languageDao().upsertLanguage(
-                existing.copy(dictionaryDownloaded = false, dictionaryEntryCount = 0)
-            )
+    suspend fun removeEnglishDictionaryPack(pack: EnglishDictionaryPack) = withContext(Dispatchers.IO) {
+        if (pack == EnglishDictionaryPack.ONLINE_MODERN) {
+            setOnlineEnglishDictEnabled(false)
         }
+        database.languageDictionaryDao().deleteDictionary(pack.id)
+        if (pack == EnglishDictionaryPack.WEBSTER_1828) {
+            val existing = database.languageDao().getLanguageSync("eng")
+            if (existing != null) {
+                database.languageDao().upsertLanguage(
+                    existing.copy(dictionaryDownloaded = false, dictionaryEntryCount = 0)
+                )
+            }
+        }
+        refreshEnglishDictCounts()
     }
+
+    suspend fun downloadEnglish1828Dictionary(
+        onProgress: (String) -> Unit,
+    ): Result<Int> = downloadEnglishDictionaryPack(EnglishDictionaryPack.WEBSTER_1828, onProgress)
+
+    suspend fun removeEnglish1828Dictionary() =
+        removeEnglishDictionaryPack(EnglishDictionaryPack.WEBSTER_1828)
 
     /**
      * Downloads a language pack:
@@ -763,6 +1048,8 @@ class GospelRepository(
             language = language,
             dao = database.languageDictionaryDao(),
             englishVersePreview = englishPreview,
+            preferredEnglishDictId = resolvePreferredEnglishDictId(contentId),
+            onlineEnglishEnabled = _onlineEnglishDictEnabled.value,
         )
     }
 

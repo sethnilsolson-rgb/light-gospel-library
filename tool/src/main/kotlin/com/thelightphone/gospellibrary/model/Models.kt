@@ -326,6 +326,153 @@ enum class BibleTranslation(
     }
 }
 
+enum class EnglishDictionaryPack(
+    val id: String,
+    val shortLabel: String,
+    val displayName: String,
+    val subtitle: String,
+    val approxSize: String,
+    val isOnline: Boolean = false,
+) {
+    WEBSTER_1828(
+        id = "eng_1828",
+        shortLabel = "1828",
+        displayName = "Webster's 1828 Dictionary",
+        subtitle = "Historic Restoration-era scripture definitions",
+        approxSize = "~12 MB",
+    ),
+    MODERN_WORDSET(
+        id = "eng_modern",
+        shortLabel = "Modern",
+        displayName = "Modern English (Wordset)",
+        subtitle = "Clear everyday definitions & examples",
+        approxSize = "~18 MB",
+    ),
+    CONCISE_GCIDE(
+        id = "eng_gcide",
+        shortLabel = "Literary",
+        displayName = "Classic Literary (GCIDE)",
+        subtitle = "Broad classic & theological English vocabulary",
+        approxSize = "~14 MB",
+    ),
+    ONLINE_MODERN(
+        id = "eng_online",
+        shortLabel = "Online",
+        displayName = "Live Modern Dictionary",
+        subtitle = "Instant modern lookup (auto-caches offline)",
+        approxSize = "On-demand",
+        isOnline = true,
+    );
+
+    companion object {
+        fun fromId(id: String?): EnglishDictionaryPack? =
+            entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) }
+    }
+}
+
+data class DictionaryHit(
+    val dictId: String,
+    val shortLabel: String,
+    val sourceLabel: String,
+    val headword: String,
+    val reading: String = "",
+    val definition: String,
+)
+
+data class DictionaryScopeInfo(
+    val volumeScopeKey: String,
+    val volumeLabel: String,
+    val bookScopeKey: String? = null,
+    val bookLabel: String? = null,
+)
+
+/**
+ * Resolves per-book and per-volume favorite dictionary scopes for any Gospel Library content ID.
+ * Priority: Book override -> Volume override -> Global default dictionary.
+ */
+object DictionaryScopeHelper {
+    val configurableVolumes: List<Pair<String, String>> = listOf(
+        "vol:bofm" to "Book of Mormon",
+        "vol:ot" to "Old Testament",
+        "vol:nt" to "New Testament",
+        "vol:dc" to "Doctrine & Covenants",
+        "vol:pgp" to "Pearl of Great Price",
+        "vol:gc" to "General Conference",
+        "vol:cfm" to "Come, Follow Me",
+        "vol:handbook" to "General Handbook",
+    )
+
+    fun volumeLabelForId(volumeId: String): String = when (volumeId.lowercase()) {
+        "bofm" -> "Book of Mormon"
+        "ot" -> "Old Testament"
+        "nt" -> "New Testament"
+        "dc" -> "Doctrine & Covenants"
+        "pgp" -> "Pearl of Great Price"
+        else -> "Scriptures"
+    }
+
+    fun resolveScope(contentId: String, bookDisplayName: String? = null): DictionaryScopeInfo {
+        val id = contentId.trim()
+        return when {
+            id.startsWith("scripture/") -> {
+                val parts = id.split("/")
+                val vol = parts.getOrNull(1)?.lowercase().orEmpty().ifBlank { "bofm" }
+                val book = parts.getOrNull(2)?.lowercase()
+                val bookKey = if (!book.isNullOrBlank() && vol != "dc") "book:$vol/$book" else null
+                DictionaryScopeInfo(
+                    volumeScopeKey = "vol:$vol",
+                    volumeLabel = volumeLabelForId(vol),
+                    bookScopeKey = bookKey,
+                    bookLabel = bookDisplayName?.takeIf { it.isNotBlank() } ?: book?.uppercase(),
+                )
+            }
+            id.startsWith("bofm/") -> {
+                val parts = id.split("/")
+                val book = parts.getOrNull(1)?.lowercase()
+                DictionaryScopeInfo(
+                    volumeScopeKey = "vol:bofm",
+                    volumeLabel = "Book of Mormon",
+                    bookScopeKey = book?.let { "book:bofm/$it" },
+                    bookLabel = bookDisplayName?.takeIf { it.isNotBlank() } ?: book?.uppercase(),
+                )
+            }
+            id.startsWith("gc/") -> DictionaryScopeInfo(
+                volumeScopeKey = "vol:gc",
+                volumeLabel = "General Conference",
+            )
+            id.startsWith("cfm/") -> DictionaryScopeInfo(
+                volumeScopeKey = "vol:cfm",
+                volumeLabel = "Come, Follow Me",
+            )
+            id.startsWith("handbook/") -> DictionaryScopeInfo(
+                volumeScopeKey = "vol:handbook",
+                volumeLabel = "General Handbook",
+            )
+            id.startsWith("hymn/") -> DictionaryScopeInfo(
+                volumeScopeKey = "vol:hymns",
+                volumeLabel = "Hymns",
+            )
+            else -> DictionaryScopeInfo(
+                volumeScopeKey = "vol:general",
+                volumeLabel = "Gospel Library",
+            )
+        }
+    }
+
+    fun resolvePreferredDictId(
+        contentId: String,
+        overrides: Map<String, String>,
+        globalDictId: String,
+    ): String {
+        val scope = resolveScope(contentId)
+        scope.bookScopeKey?.let { bookKey ->
+            overrides[bookKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        overrides[scope.volumeScopeKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        return globalDictId
+    }
+}
+
 data class WordLookupMatch(
     val headword: String,
     val reading: String = "",
@@ -341,6 +488,7 @@ data class WordLookupResult(
     val characterBreakdown: WordLookupMatch? = null,
     val englishVersePreview: String? = null,
     val notFound: Boolean = false,
+    val hits: List<DictionaryHit> = emptyList(),
 )
 
 data class ScriptureVolume(

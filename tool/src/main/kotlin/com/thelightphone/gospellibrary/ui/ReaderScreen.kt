@@ -69,7 +69,12 @@ import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentType
+import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
+import com.thelightphone.gospellibrary.model.DictionaryScopeInfo
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
+import com.thelightphone.gospellibrary.model.FlowingParagraph
 import com.thelightphone.gospellibrary.model.GospelLanguage
+import com.thelightphone.gospellibrary.model.ParagraphModeFormatter
 import com.thelightphone.gospellibrary.model.ReaderFontSize
 import com.thelightphone.gospellibrary.model.ReaderPageMode
 import com.thelightphone.gospellibrary.model.WordAnchor
@@ -527,13 +532,17 @@ class ReaderViewModel(
 
     val fontSize: StateFlow<ReaderFontSize> = repository.fontSize
     val pageMode: StateFlow<ReaderPageMode> = repository.pageMode
+    val paragraphMode: StateFlow<Boolean> = repository.paragraphMode
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
     val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
     val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
     val bookmarkOnLeft: StateFlow<Boolean> = repository.bookmarkOnLeft
+    val dictOverrides: StateFlow<Map<String, String>> = repository.dictOverrides
+    val globalEnglishDict: StateFlow<EnglishDictionaryPack> = repository.globalEnglishDict
 
     fun cycleWheelSensitivity() = repository.cycleWheelSensitivity()
     fun toggleWheelSpinAcceleration() = repository.toggleWheelSpinAcceleration()
+    fun setDictOverride(scopeKey: String, dictId: String?) = repository.setDictOverride(scopeKey, dictId)
 
     private val _isFullScreen = MutableStateFlow(false)
     val isFullScreen: StateFlow<Boolean> = _isFullScreen.asStateFlow()
@@ -1063,6 +1072,17 @@ class ReaderViewModel(
         repository.setPageMode(pageMode.value.toggle())
     }
 
+    fun toggleParagraphMode(preservePermille: Int) {
+        currentScrollPermille = preservePermille.coerceIn(0, 1000)
+        currentScrollPx = null
+        _pendingScrollRestore.value = ScrollRestoreRequest(
+            token = ++restoreToken,
+            permille = currentScrollPermille,
+            exactPx = null,
+        )
+        repository.toggleParagraphMode()
+    }
+
     fun toggleFullScreen() {
         _isFullScreen.value = !_isFullScreen.value
     }
@@ -1310,10 +1330,13 @@ class ReaderScreen(
         val pendingScrollRestore by viewModel.pendingScrollRestore.collectAsState()
         val fontSize by viewModel.fontSize.collectAsState()
         val pageMode by viewModel.pageMode.collectAsState()
+        val paragraphMode by viewModel.paragraphMode.collectAsState()
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
         val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
         val bookmarkOnLeft by viewModel.bookmarkOnLeft.collectAsState()
+        val dictOverrides by viewModel.dictOverrides.collectAsState()
+        val globalEnglishDict by viewModel.globalEnglishDict.collectAsState()
         val isFullScreen by viewModel.isFullScreen.collectAsState()
         var showWheelMode by remember { mutableStateOf(false) }
         var wheelMenuIndex by remember { mutableIntStateOf(0) }
@@ -1335,6 +1358,22 @@ class ReaderScreen(
         val sheetMusicPaperMode by viewModel.sheetMusicPaperMode.collectAsState()
         val isHymn = chapter?.type == ContentType.HYMN
         val activeSheetMusic = isHymn && isSheetMusicMode
+        val supportsParagraphMode = chapter?.let { ParagraphModeFormatter.supportsParagraphMode(it.type) } == true
+        val useParagraphMode = paragraphMode && supportsParagraphMode
+        val flowingParagraphs = remember(chapter?.id, chapter?.langCode, chapter?.verses, useParagraphMode) {
+            val ch = chapter
+            if (!useParagraphMode || ch == null) emptyList()
+            else ParagraphModeFormatter.groupVerses(ch.verses, ch.type)
+        }
+        val dictScope = remember(chapter?.id, chapter?.title) {
+            val ch = chapter
+            if (ch == null) {
+                DictionaryScopeInfo(volumeScopeKey = "vol:general", volumeLabel = "Gospel Library")
+            } else {
+                val (bookName, _) = WordNoteUtils.deriveGospelBookAndChapter(ch)
+                DictionaryScopeHelper.resolveScope(ch.id, bookDisplayName = bookName)
+            }
+        }
         var sheetViewMode by remember { mutableStateOf(SheetMusicViewMode.FIT) }
         var sheetZoomScale by remember(chapter?.id, activeSheetMusic) { mutableFloatStateOf(1.6f) }
         val sheetScrollState = rememberScrollState()
@@ -1354,7 +1393,7 @@ class ReaderScreen(
         val textMeasurer = rememberTextMeasurer()
         val bodyStyle = readerScaledTextStyle(textVariant)
         val scrollState = rememberScrollState()
-        val verseOffsets = remember(chapter?.id, chapter?.langCode, fontSize) { mutableMapOf<Int, Int>() }
+        val verseOffsets = remember(chapter?.id, chapter?.langCode, fontSize, useParagraphMode) { mutableMapOf<Int, Int>() }
 
         // Paged mode viewport measurement & pagination
         var pagedViewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1368,6 +1407,8 @@ class ReaderScreen(
 
         val pages = remember(
             pageMode,
+            useParagraphMode,
+            flowingParagraphs,
             chapter?.id,
             chapter?.langCode,
             chapter?.verses,
@@ -1378,6 +1419,15 @@ class ReaderScreen(
             val ch = chapter
             if (pageMode != ReaderPageMode.PAGED || ch == null || pagedViewportSize.width <= 0 || pagedViewportSize.height <= 0) {
                 emptyList()
+            } else if (useParagraphMode) {
+                GospelReaderPaginator.paginateFlowingParagraphs(
+                    paragraphs = flowingParagraphs,
+                    textMeasurer = textMeasurer,
+                    bodyStyle = bodyStyle,
+                    viewportWidthPx = (pagedViewportSize.width - sidePadPx * 2).coerceAtLeast(100),
+                    viewportHeightPx = (pagedViewportSize.height - pagedVerticalPadPx).coerceAtLeast(100),
+                    density = density,
+                )
             } else {
                 GospelReaderPaginator.paginateVerses(
                     verses = ch.verses,
@@ -1461,7 +1511,10 @@ class ReaderScreen(
                 val pageStart = curPage?.permilleStart ?: pagedAnchorPermille
                 val pageEnd = pages.getOrNull(currentPageIdx + 1)?.permilleStart ?: 1000
                 val isLastPage = pages.isEmpty() || currentPageIdx >= pages.lastIndex
-                val pageVerses = curPage?.slices?.mapNotNull { it.verseNumber }?.toSet().orEmpty()
+                val pageVerses = curPage?.slices?.flatMap { slice ->
+                    val flowNums = slice.flowingParagraph?.verseNumbers.orEmpty()
+                    if (flowNums.isNotEmpty()) flowNums else listOfNotNull(slice.verseNumber)
+                }?.toSet().orEmpty()
                 val topVerses = if (pageMode == ReaderPageMode.SCROLL && chapter != null) {
                     val scrollY = scrollState.value
                     verseOffsets.entries
@@ -1663,6 +1716,8 @@ class ReaderScreen(
             chapter?.prevId,
             matchedBookmark,
             pageMode,
+            paragraphMode,
+            supportsParagraphMode,
             currentPageIdx,
             isFullScreen,
             fontSize,
@@ -1693,6 +1748,15 @@ class ReaderScreen(
                         trailing = pageMode.chipLabel,
                     )
                 )
+                if (supportsParagraphMode) {
+                    add(
+                        WheelDialItem(
+                            id = "paragraph",
+                            title = "Paragraph Mode",
+                            trailing = if (paragraphMode) "ON" else "OFF",
+                        )
+                    )
+                }
                 add(
                     WheelDialItem(
                         id = "fullscreen",
@@ -1768,6 +1832,7 @@ class ReaderScreen(
                     }
                 }
                 "mode" -> viewModel.togglePageMode(readCurrentPermille())
+                "paragraph" -> viewModel.toggleParagraphMode(readCurrentPermille())
                 "fullscreen" -> viewModel.toggleFullScreen()
                 "sensitivity" -> viewModel.cycleWheelSensitivity()
                 "accel" -> viewModel.toggleWheelSpinAcceleration()
@@ -2319,9 +2384,43 @@ class ReaderScreen(
                                     }
                                 }
 
+                                if (supportsParagraphMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .background(
+                                                color = if (useParagraphMode) {
+                                                    LightThemeTokens.colors.content
+                                                } else {
+                                                    Color.Transparent
+                                                },
+                                                shape = RoundedCornerShape(4.dp),
+                                            )
+                                            .border(
+                                                width = 1.dp,
+                                                color = LightThemeTokens.colors.content.copy(
+                                                    alpha = if (useParagraphMode) 0.9f else 0.45f
+                                                ),
+                                                shape = RoundedCornerShape(4.dp)
+                                            )
+                                            .lightClickable { viewModel.toggleParagraphMode(readCurrentPermille()) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        LightText(
+                                            text = "Para",
+                                            variant = LightTextVariant.Detail,
+                                            color = if (useParagraphMode) {
+                                                LightThemeTokens.colors.background
+                                            } else {
+                                                LightThemeTokens.colors.content
+                                            },
+                                        )
+                                    }
+                                }
+
                                 Box(
                                     modifier = Modifier
-                                        .padding(start = 8.dp)
+                                        .padding(start = 6.dp)
                                         .border(
                                             width = 1.dp,
                                             color = LightThemeTokens.colors.content.copy(alpha = 0.45f),
@@ -2341,7 +2440,7 @@ class ReaderScreen(
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                     modifier = Modifier
-                                        .padding(start = 10.dp)
+                                        .padding(start = 8.dp)
                                         .lightClickable { viewModel.cycleFontSize(readCurrentPermille()) }
                                 )
                             }
@@ -2438,56 +2537,112 @@ class ReaderScreen(
                                     )
                             ) {
                                 activePage?.slices?.forEach { slice ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(
-                                                top = if (slice.showVerseNumber) 6.dp else 2.dp,
-                                                bottom = if (slice.isLastSlice) 8.dp else 0.dp,
-                                            ),
-                                        verticalAlignment = Alignment.Top,
-                                    ) {
-                                        if (slice.verseNumber != null) {
-                                            LightText(
-                                                text = if (slice.showVerseNumber) "${slice.verseNumber} " else "",
-                                                variant = LightTextVariant.Detail,
-                                                lighten = true,
-                                                modifier = Modifier.width(32.dp),
+                                    val flowPara = slice.flowingParagraph
+                                    if (flowPara != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(
+                                                    top = if (slice.charOffsetInVerse == 0) 4.dp else 2.dp,
+                                                    bottom = if (slice.isLastSlice) 12.dp else 0.dp,
+                                                ),
+                                        ) {
+                                            LookupableFlowingParagraphText(
+                                                paragraph = flowPara,
+                                                sliceStart = slice.charOffsetInVerse,
+                                                sliceEnd = slice.sliceEndInFlowing.takeIf { it > slice.charOffsetInVerse }
+                                                    ?: (slice.charOffsetInVerse + slice.text.length),
+                                                savedAnchors = savedNoteAnchors,
+                                                selectedAnchors = selectedWordAnchors,
+                                                isSelectingWords = isSelectingNoteWords,
+                                                variant = textVariant,
+                                                onSingleTap = onFullScreenSingleTap,
+                                                onDoubleTap = { viewModel.toggleFullScreen() },
+                                                onTapChar = { localChar ->
+                                                    val mapped = flowPara.mapCombinedOffsetToSource(slice.charOffsetInVerse + localChar)
+                                                    if (mapped != null) {
+                                                        val fullText = currentChapter.verses.getOrNull(mapped.sourceIndex)?.text
+                                                        if (fullText != null && viewModel.toggleNoteWordAt(
+                                                                paragraphIndex = mapped.sourceIndex,
+                                                                fullParagraphText = fullText,
+                                                                charIndexInParagraph = mapped.charIndexInSource,
+                                                            )
+                                                        ) {
+                                                            runCatching { vibrator.click() }
+                                                        }
+                                                    }
+                                                },
+                                                onLongPressChar = { localChar ->
+                                                    val mapped = flowPara.mapCombinedOffsetToSource(slice.charOffsetInVerse + localChar)
+                                                    if (mapped != null) {
+                                                        val fullText = currentChapter.verses.getOrNull(mapped.sourceIndex)?.text
+                                                        if (fullText != null) {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            viewModel.onWordLongPressed(
+                                                                paragraphIndex = mapped.sourceIndex,
+                                                                fullParagraphText = fullText,
+                                                                charIndexInParagraph = mapped.charIndexInSource,
+                                                                verseNumber = mapped.verseNumber,
+                                                                scrollPermille = readCurrentPermille(),
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
-                                        val fullVerseText = currentChapter.verses.getOrNull(slice.sourceIndex)?.text ?: slice.text
-                                        LookupableVerseText(
-                                            text = slice.text,
-                                            paragraphIndex = slice.sourceIndex,
-                                            sliceOffsetInParagraph = slice.charOffsetInVerse,
-                                            savedAnchors = savedNoteAnchors,
-                                            selectedAnchors = selectedWordAnchors,
-                                            isSelectingWords = isSelectingNoteWords,
-                                            variant = textVariant,
-                                            onSingleTap = onFullScreenSingleTap,
-                                            onDoubleTap = { viewModel.toggleFullScreen() },
-                                            onTapChar = { localChar ->
-                                                if (viewModel.toggleNoteWordAt(
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(
+                                                    top = if (slice.showVerseNumber) 6.dp else 2.dp,
+                                                    bottom = if (slice.isLastSlice) 8.dp else 0.dp,
+                                                ),
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            if (slice.verseNumber != null) {
+                                                LightText(
+                                                    text = if (slice.showVerseNumber) "${slice.verseNumber} " else "",
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    modifier = Modifier.width(32.dp),
+                                                )
+                                            }
+                                            val fullVerseText = currentChapter.verses.getOrNull(slice.sourceIndex)?.text ?: slice.text
+                                            LookupableVerseText(
+                                                text = slice.text,
+                                                paragraphIndex = slice.sourceIndex,
+                                                sliceOffsetInParagraph = slice.charOffsetInVerse,
+                                                savedAnchors = savedNoteAnchors,
+                                                selectedAnchors = selectedWordAnchors,
+                                                isSelectingWords = isSelectingNoteWords,
+                                                variant = textVariant,
+                                                onSingleTap = onFullScreenSingleTap,
+                                                onDoubleTap = { viewModel.toggleFullScreen() },
+                                                onTapChar = { localChar ->
+                                                    if (viewModel.toggleNoteWordAt(
+                                                            paragraphIndex = slice.sourceIndex,
+                                                            fullParagraphText = fullVerseText,
+                                                            charIndexInParagraph = slice.charOffsetInVerse + localChar,
+                                                        )
+                                                    ) {
+                                                        runCatching { vibrator.click() }
+                                                    }
+                                                },
+                                                onLongPressChar = { localChar ->
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    viewModel.onWordLongPressed(
                                                         paragraphIndex = slice.sourceIndex,
                                                         fullParagraphText = fullVerseText,
                                                         charIndexInParagraph = slice.charOffsetInVerse + localChar,
+                                                        verseNumber = slice.verseNumber,
+                                                        scrollPermille = readCurrentPermille(),
                                                     )
-                                                ) {
-                                                    runCatching { vibrator.click() }
-                                                }
-                                            },
-                                            onLongPressChar = { localChar ->
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                viewModel.onWordLongPressed(
-                                                    paragraphIndex = slice.sourceIndex,
-                                                    fullParagraphText = fullVerseText,
-                                                    charIndexInParagraph = slice.charOffsetInVerse + localChar,
-                                                    verseNumber = slice.verseNumber,
-                                                    scrollPermille = readCurrentPermille(),
-                                                )
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        )
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2503,56 +2658,115 @@ class ReaderScreen(
                             ) {
                                 Spacer(modifier = Modifier.height(12.dp))
 
-                                currentChapter.verses.forEachIndexed { idx, verse ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .onGloballyPositioned { coords ->
-                                                verseOffsets[idx] = coords.positionInParent().y.toInt()
-                                            }
-                                            .padding(end = sidePadDp, top = 6.dp, bottom = 8.dp),
-                                        verticalAlignment = Alignment.Top
-                                    ) {
-                                        verse.number?.let { num ->
-                                            LightText(
-                                                text = "$num ",
-                                                variant = LightTextVariant.Detail,
-                                                lighten = true,
-                                                modifier = Modifier.width(32.dp)
+                                if (useParagraphMode) {
+                                    flowingParagraphs.forEach { para ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .onGloballyPositioned { coords ->
+                                                    val y = coords.positionInParent().y.toInt()
+                                                    para.segments.forEach { seg ->
+                                                        verseOffsets[seg.sourceIndex] = y
+                                                    }
+                                                }
+                                                .padding(end = sidePadDp, top = 4.dp, bottom = 12.dp),
+                                        ) {
+                                            LookupableFlowingParagraphText(
+                                                paragraph = para,
+                                                sliceStart = 0,
+                                                sliceEnd = para.combinedText.length,
+                                                savedAnchors = savedNoteAnchors,
+                                                selectedAnchors = selectedWordAnchors,
+                                                isSelectingWords = isSelectingNoteWords,
+                                                variant = textVariant,
+                                                onSingleTap = onFullScreenSingleTap,
+                                                onDoubleTap = { viewModel.toggleFullScreen() },
+                                                onTapChar = { combinedChar ->
+                                                    val mapped = para.mapCombinedOffsetToSource(combinedChar)
+                                                    if (mapped != null) {
+                                                        val fullText = currentChapter.verses.getOrNull(mapped.sourceIndex)?.text
+                                                        if (fullText != null && viewModel.toggleNoteWordAt(
+                                                                paragraphIndex = mapped.sourceIndex,
+                                                                fullParagraphText = fullText,
+                                                                charIndexInParagraph = mapped.charIndexInSource,
+                                                            )
+                                                        ) {
+                                                            runCatching { vibrator.click() }
+                                                        }
+                                                    }
+                                                },
+                                                onLongPressChar = { combinedChar ->
+                                                    val mapped = para.mapCombinedOffsetToSource(combinedChar)
+                                                    if (mapped != null) {
+                                                        val fullText = currentChapter.verses.getOrNull(mapped.sourceIndex)?.text
+                                                        if (fullText != null) {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            viewModel.onWordLongPressed(
+                                                                paragraphIndex = mapped.sourceIndex,
+                                                                fullParagraphText = fullText,
+                                                                charIndexInParagraph = mapped.charIndexInSource,
+                                                                verseNumber = mapped.verseNumber,
+                                                                scrollPermille = readCurrentPermille(),
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
-                                        LookupableVerseText(
-                                            text = verse.text,
-                                            paragraphIndex = idx,
-                                            sliceOffsetInParagraph = 0,
-                                            savedAnchors = savedNoteAnchors,
-                                            selectedAnchors = selectedWordAnchors,
-                                            isSelectingWords = isSelectingNoteWords,
-                                            variant = textVariant,
-                                            onSingleTap = onFullScreenSingleTap,
-                                            onDoubleTap = { viewModel.toggleFullScreen() },
-                                            onTapChar = { charIndex ->
-                                                if (viewModel.toggleNoteWordAt(
+                                    }
+                                } else {
+                                    currentChapter.verses.forEachIndexed { idx, verse ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .onGloballyPositioned { coords ->
+                                                    verseOffsets[idx] = coords.positionInParent().y.toInt()
+                                                }
+                                                .padding(end = sidePadDp, top = 6.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.Top
+                                        ) {
+                                            verse.number?.let { num ->
+                                                LightText(
+                                                    text = "$num ",
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    modifier = Modifier.width(32.dp)
+                                                )
+                                            }
+                                            LookupableVerseText(
+                                                text = verse.text,
+                                                paragraphIndex = idx,
+                                                sliceOffsetInParagraph = 0,
+                                                savedAnchors = savedNoteAnchors,
+                                                selectedAnchors = selectedWordAnchors,
+                                                isSelectingWords = isSelectingNoteWords,
+                                                variant = textVariant,
+                                                onSingleTap = onFullScreenSingleTap,
+                                                onDoubleTap = { viewModel.toggleFullScreen() },
+                                                onTapChar = { charIndex ->
+                                                    if (viewModel.toggleNoteWordAt(
+                                                            paragraphIndex = idx,
+                                                            fullParagraphText = verse.text,
+                                                            charIndexInParagraph = charIndex,
+                                                        )
+                                                    ) {
+                                                        runCatching { vibrator.click() }
+                                                    }
+                                                },
+                                                onLongPressChar = { charIndex ->
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    viewModel.onWordLongPressed(
                                                         paragraphIndex = idx,
                                                         fullParagraphText = verse.text,
                                                         charIndexInParagraph = charIndex,
+                                                        verseNumber = verse.number,
+                                                        scrollPermille = readCurrentPermille(),
                                                     )
-                                                ) {
-                                                    runCatching { vibrator.click() }
-                                                }
-                                            },
-                                            onLongPressChar = { charIndex ->
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                viewModel.onWordLongPressed(
-                                                    paragraphIndex = idx,
-                                                    fullParagraphText = verse.text,
-                                                    charIndexInParagraph = charIndex,
-                                                    verseNumber = verse.number,
-                                                    scrollPermille = readCurrentPermille(),
-                                                )
-                                            },
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
                                     }
                                 }
 
@@ -2792,6 +3006,15 @@ class ReaderScreen(
                                 ) {
                                     viewModel.togglePageMode(readCurrentPermille())
                                 }
+                                if (supportsParagraphMode) {
+                                    HudChip(
+                                        label = if (useParagraphMode) "Para ON" else "Para",
+                                        active = useParagraphMode,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        viewModel.toggleParagraphMode(readCurrentPermille())
+                                    }
+                                }
                                 HudChip(
                                     label = "Font ${fontSize.displayLabel}",
                                     modifier = Modifier.weight(1f),
@@ -2799,8 +3022,15 @@ class ReaderScreen(
                                     viewModel.cycleFontSize(readCurrentPermille())
                                 }
                             }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             HudChip(
-                                label = if (wheelControlsEnabled) "Wheel" else "No Whl",
+                                label = if (wheelControlsEnabled) "Wheel ON" else "Wheel OFF",
                                 active = wheelControlsEnabled,
                                 modifier = Modifier.weight(1f),
                             ) {
@@ -2847,6 +3077,12 @@ class ReaderScreen(
                             isLookingUp = isLookingUp,
                             result = lookupResult,
                             isConferenceTalk = chapter?.type == ContentType.GENERAL_CONFERENCE,
+                            dictScope = dictScope,
+                            dictOverrides = dictOverrides,
+                            globalEnglishDictId = globalEnglishDict.id,
+                            onSetDictOverride = { scopeKey, dictId ->
+                                viewModel.setDictOverride(scopeKey, dictId)
+                            },
                             onAddNote = { viewModel.startNoteWordSelection() },
                             onEditNote = { note -> viewModel.openExistingNoteEditor(note) },
                             onDismiss = { viewModel.dismissLookup() },
@@ -2954,12 +3190,93 @@ private fun TextUnit.scaledTextUnit(): TextUnit {
 }
 
 @Composable
+private fun LookupableFlowingParagraphText(
+    paragraph: FlowingParagraph,
+    sliceStart: Int,
+    sliceEnd: Int,
+    savedAnchors: List<WordAnchor>,
+    selectedAnchors: List<WordAnchor>,
+    isSelectingWords: Boolean,
+    variant: LightTextVariant,
+    onSingleTap: () -> Unit = {},
+    onDoubleTap: () -> Unit,
+    onTapChar: (Int) -> Unit,
+    onLongPressChar: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val style = readerScaledTextStyle(variant)
+    val color = LightThemeTokens.colors.content
+    val verseNumberColor = color.copy(alpha = 0.62f)
+    val verseNumberSize = remember(style.fontSize) {
+        if (style.fontSize != TextUnit.Unspecified) style.fontSize * 0.78f else TextUnit.Unspecified
+    }
+    val layoutResultState = remember { mutableStateOf<TextLayoutResult?>(null) }
+    val currentOnSingleTap by rememberUpdatedState(onSingleTap)
+    val currentOnDoubleTap by rememberUpdatedState(onDoubleTap)
+    val currentOnTapChar by rememberUpdatedState(onTapChar)
+    val currentOnLongPressChar by rememberUpdatedState(onLongPressChar)
+
+    val annotatedText = remember(
+        paragraph,
+        sliceStart,
+        sliceEnd,
+        savedAnchors,
+        selectedAnchors,
+        verseNumberColor,
+        verseNumberSize,
+    ) {
+        paragraph.buildAnnotatedText(
+            sliceStart = sliceStart,
+            sliceEnd = sliceEnd,
+            savedAnchors = savedAnchors,
+            selectedAnchors = selectedAnchors,
+            verseNumberColor = verseNumberColor,
+            verseNumberFontSize = verseNumberSize,
+        )
+    }
+
+    val gestureModifier = modifier.pointerInput(paragraph.combinedText, sliceStart, sliceEnd, variant, isSelectingWords) {
+        if (isSelectingWords) {
+            detectTapGestures(
+                onTap = { position ->
+                    layoutResultState.value?.let { layout ->
+                        currentOnTapChar(layout.getOffsetForPosition(position))
+                    }
+                },
+            )
+        } else {
+            detectTapGestures(
+                onTap = { currentOnSingleTap() },
+                onDoubleTap = { currentOnDoubleTap() },
+                onLongPress = { position ->
+                    layoutResultState.value?.let { layout ->
+                        currentOnLongPressChar(layout.getOffsetForPosition(position))
+                    }
+                },
+            )
+        }
+    }
+
+    Text(
+        text = annotatedText,
+        color = color,
+        style = style,
+        onTextLayout = { layoutResultState.value = it },
+        modifier = gestureModifier,
+    )
+}
+
+@Composable
 private fun DictionaryLookupCard(
     heldWord: ReaderViewModel.HeldWordContext?,
     lookupEnabled: Boolean,
     isLookingUp: Boolean,
     result: WordLookupResult?,
     isConferenceTalk: Boolean,
+    dictScope: DictionaryScopeInfo,
+    dictOverrides: Map<String, String>,
+    globalEnglishDictId: String,
+    onSetDictOverride: (scopeKey: String, dictId: String?) -> Unit,
     onAddNote: () -> Unit,
     onEditNote: (NoteEntity) -> Unit,
     onDismiss: () -> Unit,
@@ -2967,19 +3284,24 @@ private fun DictionaryLookupCard(
 ) {
     val colors = LightThemeTokens.colors
     var showEnglishVerse by remember(result) { mutableStateOf(false) }
+    var selectedHitIndex by remember(result) { mutableIntStateOf(0) }
+    val hits = result?.hits.orEmpty()
+    val activeHit = hits.getOrNull(selectedHitIndex.coerceIn(0, (hits.size - 1).coerceAtLeast(0)))
 
     Column(
         modifier = modifier
             .background(colors.background, RoundedCornerShape(6.dp))
             .border(width = 1.5.dp, color = colors.content, shape = RoundedCornerShape(6.dp))
             .padding(horizontal = 14.dp, vertical = 12.dp)
-            .heightIn(max = 360.dp)
+            .heightIn(max = 380.dp)
     ) {
         val headerTitle = when {
+            activeHit != null -> activeHit.headword
             result != null -> result.headword
             heldWord != null -> heldWord.wordText
             else -> "Looking up..."
         }
+        val activeReading = activeHit?.reading ?: result?.reading.orEmpty()
 
         // Header: Word + Reading/Pinyin + Close button
         Row(
@@ -2992,16 +3314,17 @@ private fun DictionaryLookupCard(
                         text = headerTitle,
                         variant = LightTextVariant.Subheading
                     )
-                    if (result != null && result.reading.isNotBlank()) {
+                    if (activeReading.isNotBlank()) {
                         Spacer(modifier = Modifier.width(8.dp))
                         LightText(
-                            text = result.reading,
+                            text = activeReading,
                             variant = LightTextVariant.Paragraph,
                             lighten = true
                         )
                     }
                 }
                 val sourceLine = when {
+                    activeHit != null -> activeHit.sourceLabel
                     result != null -> result.sourceLabel
                     isLookingUp -> "Looking up definition..."
                     !lookupEnabled -> "Offline dictionary not downloaded"
@@ -3025,6 +3348,115 @@ private fun DictionaryLookupCard(
             )
         }
 
+        // Dictionary switcher tabs + 1-tap Book/Volume favorite pinning when English hits exist
+        if (hits.isNotEmpty() && activeHit != null) {
+            if (hits.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    hits.forEachIndexed { idx, hit ->
+                        val selected = idx == selectedHitIndex
+                        Box(
+                            modifier = Modifier
+                                .background(
+                                    color = if (selected) colors.content else colors.background,
+                                    shape = RoundedCornerShape(4.dp),
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = colors.content.copy(alpha = if (selected) 1f else 0.45f),
+                                    shape = RoundedCornerShape(4.dp),
+                                )
+                                .lightClickable { selectedHitIndex = idx }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            LightText(
+                                text = hit.shortLabel,
+                                variant = LightTextVariant.Detail,
+                                color = if (selected) colors.background else colors.content,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1-tap Book / Volume favorite dictionary pinning
+            val viewedDictId = activeHit.dictId
+            val isPinnedForVol = dictOverrides[dictScope.volumeScopeKey] == viewedDictId
+            val bookKey = dictScope.bookScopeKey
+            val isPinnedForBook = bookKey != null && dictOverrides[bookKey] == viewedDictId
+            val isAlreadyGlobalOnly = viewedDictId == globalEnglishDictId && !isPinnedForVol && !isPinnedForBook
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (bookKey != null && !dictScope.bookLabel.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .background(
+                                color = if (isPinnedForBook) colors.content else colors.background,
+                                shape = RoundedCornerShape(4.dp),
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = colors.content.copy(alpha = if (isPinnedForBook) 1f else 0.4f),
+                                shape = RoundedCornerShape(4.dp),
+                            )
+                            .lightClickable {
+                                onSetDictOverride(bookKey, if (isPinnedForBook) null else viewedDictId)
+                            }
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                    ) {
+                        LightText(
+                            text = if (isPinnedForBook) "★ ${dictScope.bookLabel}" else "☆ ${dictScope.bookLabel}",
+                            variant = LightTextVariant.Detail,
+                            color = if (isPinnedForBook) colors.background else colors.content,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .background(
+                            color = if (isPinnedForVol) colors.content else colors.background,
+                            shape = RoundedCornerShape(4.dp),
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = colors.content.copy(alpha = if (isPinnedForVol) 1f else 0.4f),
+                            shape = RoundedCornerShape(4.dp),
+                        )
+                        .lightClickable {
+                            onSetDictOverride(
+                                dictScope.volumeScopeKey,
+                                if (isPinnedForVol) null else viewedDictId,
+                            )
+                        }
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    val volChipLabel = when {
+                        isPinnedForVol -> "★ ${dictScope.volumeLabel}"
+                        isAlreadyGlobalOnly -> "★ Default (${dictScope.volumeLabel})"
+                        else -> "☆ ${dictScope.volumeLabel}"
+                    }
+                    LightText(
+                        text = volChipLabel,
+                        variant = LightTextVariant.Detail,
+                        color = if (isPinnedForVol) colors.background else colors.content,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
         HorizontalDivider(
             color = colors.content.copy(alpha = 0.25f),
             thickness = 1.dp,
@@ -3045,7 +3477,7 @@ private fun DictionaryLookupCard(
                 )
             } else if (result != null) {
                 LightText(
-                    text = result.definition,
+                    text = activeHit?.definition ?: result.definition,
                     variant = LightTextVariant.Paragraph
                 )
 

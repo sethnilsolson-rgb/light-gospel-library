@@ -1,0 +1,270 @@
+package com.thelightphone.gospellibrary
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import com.thelightphone.gospellibrary.data.GospelStudyBackup
+import com.thelightphone.gospellibrary.data.LanguageDictionaryService
+import com.thelightphone.gospellibrary.db.BookmarkEntity
+import com.thelightphone.gospellibrary.db.HighlightEntity
+import com.thelightphone.gospellibrary.db.LastReadEntity
+import com.thelightphone.gospellibrary.db.NoteEntity
+import com.thelightphone.gospellibrary.model.ContentType
+import com.thelightphone.gospellibrary.model.ContentVerse
+import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
+import com.thelightphone.gospellibrary.model.ParagraphModeFormatter
+import com.thelightphone.gospellibrary.model.WordAnchor
+import com.thelightphone.gospellibrary.model.WordNoteUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.util.zip.ZipInputStream
+
+class ParagraphAndDictionaryBackupTest {
+
+    @Test
+    fun `paragraph mode groups scripture verses while keeping inline verse numbers visible and mappable`() {
+        val verses = listOf(
+            ContentVerse(1, "I, Nephi, having been born of goodly parents, therefore I was taught somewhat in all the learning of my father."),
+            ContentVerse(2, "Yea, I make a record in the language of my father, which consists of the learning of the Jews and the language of the Egyptians."),
+            ContentVerse(3, "And I know that the record which I make is true; and I make it with mine own hand; and I make it according to my knowledge."),
+            ContentVerse(4, "And it came to pass in the commencement of the first year of the reign of Zedekiah, king of Judah, my father Lehi dwelt at Jerusalem."),
+            ContentVerse(5, "Wherefore it came to pass that my father, Lehi, as he went forth prayed unto the Lord, yea, even with all his heart."),
+        )
+
+        val paragraphs = ParagraphModeFormatter.groupVerses(verses, ContentType.SCRIPTURE)
+        assertTrue("Expected fewer flowing paragraphs than raw verses", paragraphs.size in 1..3)
+
+        // Every verse number 1..5 must be visible inside combinedText
+        val allText = paragraphs.joinToString("\n") { it.combinedText }
+        for (n in 1..5) {
+            assertTrue("Verse number $n should remain visible inline", allText.contains("$n\u00A0"))
+        }
+
+        // Exact bidirectional mapping: tapping a word inside verse 2 maps back to sourceIndex=1, verseNumber=2
+        val firstPara = paragraphs.first()
+        val seg2 = firstPara.segments.first { it.verseNumber == 2 }
+        val recordIdxInVerse2 = verses[1].text.indexOf("record")
+        assertTrue(recordIdxInVerse2 > 0)
+        val combinedOffset = seg2.textStart + recordIdxInVerse2
+        val mapped = firstPara.mapCombinedOffsetToSource(combinedOffset)
+        assertNotNull(mapped)
+        assertEquals(1, mapped!!.sourceIndex)
+        assertEquals(2, mapped.verseNumber)
+        assertEquals(recordIdxInVerse2, mapped.charIndexInSource)
+
+        val anchor = WordNoteUtils.extractWordAnchor(verses[1].text, mapped.sourceIndex, mapped.charIndexInSource)
+        assertNotNull(anchor)
+        assertEquals("record", WordNoteUtils.extractWordText(verses[1].text, anchor!!))
+
+        // Saved underlines render cleanly onto flowing AnnotatedString
+        val annotated = firstPara.buildAnnotatedText(
+            savedAnchors = listOf(anchor),
+            verseNumberColor = Color.Gray,
+            verseNumberFontSize = 12.sp,
+        )
+        assertTrue(annotated.spanStyles.size >= firstPara.segments.size + 1)
+    }
+
+    @Test
+    fun `paragraph mode merges short talk paragraphs and preserves standalone headings`() {
+        val talkParagraphs = listOf(
+            ContentVerse(null, "A Living Witness"),
+            ContentVerse(1, "Brothers and sisters, I am grateful to speak with you today."),
+            ContentVerse(2, "The Lord knows each of us by name and hears our prayers."),
+            ContentVerse(3, "When we turn our hearts to Him, peace follows."),
+        )
+
+        val grouped = ParagraphModeFormatter.groupVerses(talkParagraphs, ContentType.GENERAL_CONFERENCE)
+        assertEquals("Heading should stay standalone and short body paragraphs merge", 2, grouped.size)
+        assertEquals("A Living Witness", grouped[0].combinedText)
+        assertTrue(grouped[1].combinedText.contains("1\u00A0"))
+        assertTrue(grouped[1].combinedText.contains("2\u00A0"))
+        assertTrue(grouped[1].combinedText.contains("3\u00A0"))
+        assertFalse(ParagraphModeFormatter.supportsParagraphMode(ContentType.HYMN))
+    }
+
+    @Test
+    fun `dictionary scope resolves book override then volume override then global default`() {
+        val overrides = mapOf(
+            "vol:bofm" to EnglishDictionaryPack.WEBSTER_1828.id,
+            "book:bofm/2-ne" to EnglishDictionaryPack.CONCISE_GCIDE.id,
+            "vol:gc" to EnglishDictionaryPack.MODERN_WORDSET.id,
+        )
+
+        // Book override beats volume override
+        assertEquals(
+            EnglishDictionaryPack.CONCISE_GCIDE.id,
+            DictionaryScopeHelper.resolvePreferredDictId(
+                contentId = "scripture/bofm/2-ne/2",
+                overrides = overrides,
+                globalDictId = EnglishDictionaryPack.ONLINE_MODERN.id,
+            ),
+        )
+
+        // Volume override applies when book has no override
+        assertEquals(
+            EnglishDictionaryPack.WEBSTER_1828.id,
+            DictionaryScopeHelper.resolvePreferredDictId(
+                contentId = "scripture/bofm/1-ne/3",
+                overrides = overrides,
+                globalDictId = EnglishDictionaryPack.ONLINE_MODERN.id,
+            ),
+        )
+
+        // General Conference uses its volume favorite
+        assertEquals(
+            EnglishDictionaryPack.MODERN_WORDSET.id,
+            DictionaryScopeHelper.resolvePreferredDictId(
+                contentId = "gc/2026-10/test-talk",
+                overrides = overrides,
+                globalDictId = EnglishDictionaryPack.WEBSTER_1828.id,
+            ),
+        )
+
+        // Unconfigured volume falls back to global default
+        assertEquals(
+            EnglishDictionaryPack.ONLINE_MODERN.id,
+            DictionaryScopeHelper.resolvePreferredDictId(
+                contentId = "scripture/nt/john/3",
+                overrides = overrides,
+                globalDictId = EnglishDictionaryPack.ONLINE_MODERN.id,
+            ),
+        )
+    }
+
+    @Test
+    fun `wordset gcide and free dictionary api parsers extract clean English definitions`() {
+        val wordsetSample = """
+            {
+              "faith": {
+                "word": "faith",
+                "meanings": [
+                  {
+                    "speech_part": "noun",
+                    "def": "complete trust or confidence in someone or something",
+                    "example": "This restores one's faith in humanity."
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val wsEntries = LanguageDictionaryService.parseWordsetJson(wordsetSample)
+        assertEquals(1, wsEntries.size)
+        assertEquals("faith", wsEntries[0].headword)
+        assertTrue(wsEntries[0].definition.contains("(noun)"))
+
+        val gcideParsed = LanguageDictionaryService.parseGcideCsvRow("\"Charity\",\"n.\",\"Love, benevolence, good will.\"")
+        assertNotNull(gcideParsed)
+        assertEquals("charity", gcideParsed!!.first)
+        assertTrue(gcideParsed.second.contains("Love, benevolence"))
+
+        val apiSample = """
+            [
+              {
+                "word": "hope",
+                "phonetic": "/hoʊp/",
+                "meanings": [
+                  {
+                    "partOfSpeech": "noun",
+                    "definitions": [
+                      {"definition": "A feeling of expectation and desire for a certain thing to happen."}
+                    ]
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val apiParsed = LanguageDictionaryService.parseFreeDictionaryApiJson(apiSample)
+        assertNotNull(apiParsed)
+        assertEquals("hope", apiParsed!!.first)
+        assertTrue(apiParsed.second.contains("/hoʊp/"))
+    }
+
+    @Test
+    fun `study backup v2 round-trips notes bookmarks highlights lastRead and per-volume dictionary settings`() {
+        val bookmarks = listOf(
+            BookmarkEntity(
+                contentId = "scripture/bofm/1-ne/3",
+                title = "1 Nephi 3:7",
+                snippet = "I will go and do",
+                verseNumber = 7,
+                scrollPermille = 320,
+                createdAt = 1_700_000_000_000L,
+            )
+        )
+        val notes = listOf(
+            NoteEntity(
+                contentId = "scripture/bofm/1-ne/3",
+                bookTitle = "1 Nephi",
+                chapterTitle = "1 Nephi 3",
+                anchorsEncoded = WordNoteUtils.encodeAnchors(listOf(WordAnchor(6, 0, 10))),
+                quotedText = "I will go and do",
+                noteText = "Obedience opens the way.",
+                scrollPermille = 320,
+                createdAt = 1_700_000_000_000L,
+                updatedAt = 1_700_000_005_000L,
+            )
+        )
+        val highlights = listOf(
+            HighlightEntity(contentId = "scripture/bofm/1-ne/3", verseNumber = 7, createdAt = 1_700_000_000_000L)
+        )
+        val lastRead = LastReadEntity(
+            contentId = "scripture/bofm/1-ne/3",
+            title = "1 Nephi 3",
+            subtitle = "Book of Mormon",
+            scrollPermille = 320,
+            updatedAt = 1_700_000_010_000L,
+        )
+        val settings = mapOf(
+            "paragraphMode" to "true",
+            "bookmarkOnLeft" to "true",
+            "globalEnglishDict" to EnglishDictionaryPack.WEBSTER_1828.id,
+            "dictOverride.vol:gc" to EnglishDictionaryPack.MODERN_WORDSET.id,
+            "dictOverride.book:bofm/2-ne" to EnglishDictionaryPack.CONCISE_GCIDE.id,
+        )
+
+        val zipBytes = GospelStudyBackup.exportStudyZipBytes(
+            bookmarks = bookmarks,
+            notes = notes,
+            highlights = highlights,
+            lastRead = lastRead,
+            settings = settings,
+        )
+
+        var jsonPayload: String? = null
+        var hasMarkdown = false
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == GospelStudyBackup.BACKUP_JSON_NAME) {
+                    jsonPayload = zis.readBytes().toString(Charsets.UTF_8)
+                } else if (entry.name == GospelStudyBackup.BACKUP_MD_NAME) {
+                    hasMarkdown = true
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+
+        assertNotNull(jsonPayload)
+        assertTrue(hasMarkdown)
+
+        val decoded = GospelStudyBackup.decodeBackupJson(jsonPayload!!)
+        assertEquals(2, decoded.formatVersion)
+        assertEquals(1, decoded.bookmarks.size)
+        assertEquals(1, decoded.notes.size)
+        assertEquals(1, decoded.highlights.size)
+        assertEquals("scripture/bofm/1-ne/3", decoded.lastRead?.contentId)
+        assertEquals("true", decoded.settings["paragraphMode"])
+        assertEquals(EnglishDictionaryPack.MODERN_WORDSET.id, decoded.settings["dictOverride.vol:gc"])
+        assertEquals(EnglishDictionaryPack.CONCISE_GCIDE.id, decoded.settings["dictOverride.book:bofm/2-ne"])
+
+        // Deduplication check on highlights
+        val deduped = GospelStudyBackup.filterNewHighlights(highlights, decoded.highlights)
+        assertTrue(deduped.isEmpty())
+    }
+}
