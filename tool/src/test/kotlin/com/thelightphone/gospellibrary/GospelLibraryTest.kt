@@ -1195,15 +1195,22 @@ class GospelLibraryTest {
             assertEquals(2, stats.bookCount)
             assertEquals(4, stats.verseCount)
 
-            // Before ready.ok marker exists, translation is not reported as downloaded
+            // Before ready.ok marker exists, only built-in translations (KJV + JST) are reported
             assertEquals(
-                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV),
+                listOf(
+                    com.thelightphone.gospellibrary.model.BibleTranslation.KJV,
+                    com.thelightphone.gospellibrary.model.BibleTranslation.JST,
+                ),
                 svc.getDownloadedTranslations(tempRoot),
             )
 
             java.io.File(esvDir, "ready.ok").writeText("4\n", Charsets.UTF_8)
             assertEquals(
-                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV, esv),
+                listOf(
+                    com.thelightphone.gospellibrary.model.BibleTranslation.KJV,
+                    com.thelightphone.gospellibrary.model.BibleTranslation.JST,
+                    esv,
+                ),
                 svc.getDownloadedTranslations(tempRoot),
             )
 
@@ -1219,7 +1226,10 @@ class GospelLibraryTest {
 
             svc.removeTranslation(tempRoot, esv)
             assertEquals(
-                listOf(com.thelightphone.gospellibrary.model.BibleTranslation.KJV),
+                listOf(
+                    com.thelightphone.gospellibrary.model.BibleTranslation.KJV,
+                    com.thelightphone.gospellibrary.model.BibleTranslation.JST,
+                ),
                 svc.getDownloadedTranslations(tempRoot),
             )
         } finally {

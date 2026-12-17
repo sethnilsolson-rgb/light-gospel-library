@@ -608,9 +608,9 @@ class SettingsScreen(
                                 )
                                 LightText(
                                     text = if (paragraphMode) {
-                                        "Scriptures & talks flow in readable paragraphs with inline verse numbers. Also toggleable from single-tap reader screen."
+                                        "Book of Mormon follows original 1830 edition paragraph breaks; other scriptures & talks flow with inline verse numbers."
                                     } else {
-                                        "Classic verse-by-verse layout. Turn ON for flowing paragraphs (also on single-tap reader screen)."
+                                        "Classic verse-by-verse layout. Turn ON for flowing paragraphs (1830 breaks for Book of Mormon)."
                                     },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
@@ -1032,7 +1032,7 @@ class SettingsScreen(
                             modifier = Modifier.padding(bottom = 4.dp)
                         )
                         LightText(
-                            text = "Download offline translations for Old & New Testament. Tap the badge left of any Bible chapter title to switch.",
+                            text = "KJV and Joseph Smith Translation (JST) are built in. Download more offline translations below, or tap the badge beside any Bible chapter title to switch.",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = rightPad, bottom = 10.dp)

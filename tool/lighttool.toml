@@ -1,8 +1,8 @@
 [tool]
 id = "com.setholson.gospellibrary"
 label = "Gospel Library"
-versionCode = 40
-versionName = "2.0.0"
+versionCode = 41
+versionName = "2.1.0"
 permissions = ["android.permission.INTERNET"]
 capabilities = ["tool-manager-provider"]
 # for the LightOS emulator, use the line below and build with -DlightSdk.allowAltServerPackage=true

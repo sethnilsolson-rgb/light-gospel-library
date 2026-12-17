@@ -236,6 +236,15 @@ enum class BibleTranslation(
         approxSizeMb = "",
         isBuiltIn = true,
     ),
+    JST(
+        id = "jst",
+        shortBadge = "JST",
+        displayName = "Joseph Smith Translation",
+        subtitle = "Built-in Inspired Version (1867)",
+        remoteCode = "",
+        approxSizeMb = "",
+        isBuiltIn = true,
+    ),
     NRSV(
         id = "nrsv",
         shortBadge = "NRSV",

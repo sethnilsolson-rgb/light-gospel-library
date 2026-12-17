@@ -18,6 +18,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
 /**
@@ -31,10 +32,17 @@ object BibleTranslationService {
 
     private const val BASE_DIR_NAME = "bible_translations"
     private const val READY_MARKER = "ready.ok"
+    internal const val JST_ASSET_PATH = "scriptures/jst-bible.bin"
+    private const val SONG_OF_SOLOMON_BOOK_NUM = 22
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MIN_EXPECTED_BOOKS = 60
     private const val MIN_EXPECTED_VERSES = 25_000
+
+    private val jstLock = Any()
+
+    @Volatile
+    private var jstChaptersByBook: Map<Int, Map<Int, List<ContentVerse>>>? = null
 
     private val SUP_TAG_REGEX = Regex("<sup\\b[^>]*>.*?</sup>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val STRONGS_TAG_REGEX = Regex("<[sf]\\b[^>]*>.*?</[sf]>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -75,7 +83,7 @@ object BibleTranslationService {
     }
 
     fun getDownloadedTranslations(filesDir: File?): List<BibleTranslation> {
-        val result = mutableListOf(BibleTranslation.KJV)
+        val result = BibleTranslation.entries.filter { it.isBuiltIn }.toMutableList()
         if (filesDir != null) {
             BibleTranslation.downloadable.forEach { translation ->
                 if (isDownloaded(filesDir, translation)) {
@@ -94,13 +102,77 @@ object BibleTranslationService {
         }
     }
 
+    internal fun ensureJstLoaded(assetStreamProvider: ((String) -> InputStream?)?): Map<Int, Map<Int, List<ContentVerse>>>? {
+        jstChaptersByBook?.let { return it }
+        val provider = assetStreamProvider ?: return null
+        return synchronized(jstLock) {
+            jstChaptersByBook?.let { return@synchronized it }
+            val stream = runCatching { provider(JST_ASSET_PATH) }.getOrNull() ?: return@synchronized null
+            val parsed = runCatching {
+                stream.use { parseJstGzipStream(it) }
+            }.getOrNull()
+            if (!parsed.isNullOrEmpty()) {
+                jstChaptersByBook = parsed
+            }
+            parsed
+        }
+    }
+
+    internal fun parseJstGzipStream(rawStream: InputStream): Map<Int, Map<Int, List<ContentVerse>>> {
+        val books = HashMap<Int, HashMap<Int, ArrayList<ContentVerse>>>(66)
+        GZIPInputStream(BufferedInputStream(rawStream, 32 * 1024)).use { gz ->
+            BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 32 * 1024).useLines { lines ->
+                for (line in lines) {
+                    val t1 = line.indexOf('\t')
+                    if (t1 <= 0) continue
+                    val t2 = line.indexOf('\t', t1 + 1)
+                    if (t2 <= t1 + 1) continue
+                    val t3 = line.indexOf('\t', t2 + 1)
+                    if (t3 <= t2 + 1) continue
+                    val bookNum = line.substring(0, t1).toIntOrNull() ?: continue
+                    val chapterNum = line.substring(t1 + 1, t2).toIntOrNull() ?: continue
+                    val verseNum = line.substring(t2 + 1, t3).toIntOrNull() ?: continue
+                    val text = line.substring(t3 + 1).trim()
+                    if (text.isEmpty()) continue
+                    val chMap = books.getOrPut(bookNum) { HashMap() }
+                    val vList = chMap.getOrPut(chapterNum) { ArrayList() }
+                    vList.add(ContentVerse(number = verseNum, text = text))
+                }
+            }
+        }
+        return books
+    }
+
+    private fun loadJstChapterVerses(
+        assetStreamProvider: ((String) -> InputStream?)?,
+        volumeId: String,
+        bookId: String,
+        chapterNum: Int,
+    ): List<ContentVerse>? {
+        val bookNum = bookNumberFor(volumeId, bookId) ?: return null
+        if (bookNum == SONG_OF_SOLOMON_BOOK_NUM) {
+            return listOf(
+                ContentVerse(
+                    number = null,
+                    text = "Joseph Smith wrote that \"the Songs of Solomon are not inspired writings\" and omitted this book from the Joseph Smith Translation (Inspired Version). Tap JST at the top to switch back to the King James Version.",
+                )
+            )
+        }
+        val books = ensureJstLoaded(assetStreamProvider) ?: return null
+        return books[bookNum]?.get(chapterNum)?.ifEmpty { null }
+    }
+
     fun loadChapterVerses(
         filesDir: File?,
         translation: BibleTranslation,
         volumeId: String,
         bookId: String,
         chapterNum: Int,
+        assetStreamProvider: ((String) -> InputStream?)? = null,
     ): List<ContentVerse>? {
+        if (translation == BibleTranslation.JST) {
+            return loadJstChapterVerses(assetStreamProvider, volumeId, bookId, chapterNum)
+        }
         if (translation.isBuiltIn || filesDir == null) return null
         val bookNum = bookNumberFor(volumeId, bookId) ?: return null
         val dir = translationDir(filesDir, translation)

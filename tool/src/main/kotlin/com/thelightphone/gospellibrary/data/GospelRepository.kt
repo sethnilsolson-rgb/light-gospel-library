@@ -130,7 +130,7 @@ class GospelRepository(
     val homeShortcut2: StateFlow<HomeShortcut> = _homeShortcut2.asStateFlow()
 
     private val _downloadedBibleTranslations =
-        MutableStateFlow<List<BibleTranslation>>(listOf(BibleTranslation.KJV))
+        MutableStateFlow<List<BibleTranslation>>(BibleTranslationService.getDownloadedTranslations(null))
     val downloadedBibleTranslations: StateFlow<List<BibleTranslation>> =
         _downloadedBibleTranslations.asStateFlow()
 
@@ -144,6 +144,7 @@ class GospelRepository(
 
     init {
         ioScope.launch {
+            Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
             GeneralConferenceData.ensureBundledLoaded(assetStreamProvider)
             HymnsData.ensureBundledLoaded(assetStreamProvider)
             HandbookData.ensureBundledLoaded(assetStreamProvider)
@@ -159,6 +160,7 @@ class GospelRepository(
         if (dir != null && appFilesDir == null) {
             appFilesDir = dir
             ioScope.launch {
+                Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
                 ComeFollowMeData.ensureLoaded(assetStreamProvider, dir)
                 _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
                 refreshDownloadedBibleTranslations()
@@ -1289,6 +1291,7 @@ class GospelRepository(
                             volumeId = volumeId,
                             bookId = bookId,
                             chapterNum = chapterNum,
+                            assetStreamProvider = assetStreamProvider,
                         )
                         if (!altVerses.isNullOrEmpty()) {
                             val baseSub = baseEnglish.subtitle?.takeIf { it.isNotBlank() }
@@ -1403,6 +1406,9 @@ class GospelRepository(
                     val volumeId = parts[1]
                     val bookId = parts[2]
                     val chapter = parts[3].toIntOrNull() ?: 1
+                    if (volumeId == "bofm") {
+                        Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
+                    }
                     val book = StandardWorksData.findBook(volumeId, bookId)
                     val loaded = if (book != null && assetStreamProvider != null) {
                         ScriptureAssetLoader.loadVerses(assetStreamProvider, volumeId, book.shortTitle, chapter).ifEmpty { null }
@@ -1415,6 +1421,7 @@ class GospelRepository(
                 if (parts.size == 3) {
                     val bookId = parts[1]
                     val chapter = parts[2].toIntOrNull() ?: 1
+                    Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
                     val book = StandardWorksData.findBook("bofm", bookId)
                     val loaded = if (book != null && assetStreamProvider != null) {
                         ScriptureAssetLoader.loadVerses(assetStreamProvider, "bofm", book.shortTitle, chapter).ifEmpty { null }
@@ -1498,6 +1505,7 @@ class GospelRepository(
                 if (assetStreamProvider != null && this.assetStreamProvider == null) {
                     this.assetStreamProvider = assetStreamProvider
                     ioScope.launch {
+                        Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
                         ensureConferenceAssetLoaded()
                         ensureHymnsLoaded()
                         ensureHandbookLoaded()

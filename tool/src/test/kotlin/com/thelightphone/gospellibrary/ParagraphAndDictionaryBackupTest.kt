@@ -2,12 +2,15 @@ package com.thelightphone.gospellibrary
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
+import com.thelightphone.gospellibrary.data.BibleTranslationService
+import com.thelightphone.gospellibrary.data.Bom1830ParagraphBreaks
 import com.thelightphone.gospellibrary.data.GospelStudyBackup
 import com.thelightphone.gospellibrary.data.LanguageDictionaryService
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.HighlightEntity
 import com.thelightphone.gospellibrary.db.LastReadEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
+import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.ContentType
 import com.thelightphone.gospellibrary.model.ContentVerse
 import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
@@ -18,9 +21,11 @@ import com.thelightphone.gospellibrary.model.WordNoteUtils
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.zip.ZipInputStream
 
 class ParagraphAndDictionaryBackupTest {
@@ -266,5 +271,105 @@ class ParagraphAndDictionaryBackupTest {
         // Deduplication check on highlights
         val deduped = GospelStudyBackup.filterNewHighlights(highlights, decoded.highlights)
         assertTrue(deduped.isEmpty())
+    }
+
+    private fun resolveAssetFile(relativeAssetPath: String): File {
+        val candidates = listOf(
+            File("src/main/assets/$relativeAssetPath"),
+            File("tool/src/main/assets/$relativeAssetPath"),
+        )
+        return candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate asset $relativeAssetPath from ${File(".").absolutePath}")
+    }
+
+    @Test
+    fun `1830 Book of Mormon paragraph breaks asset covers all 239 chapters and drives strict paragraph grouping`() {
+        val assetFile = resolveAssetFile(Bom1830ParagraphBreaks.ASSET_PATH)
+        Bom1830ParagraphBreaks.ensureLoaded { path ->
+            if (path == Bom1830ParagraphBreaks.ASSET_PATH) assetFile.inputStream() else null
+        }
+
+        assertEquals(239, Bom1830ParagraphBreaks.chapterCount())
+        val firstNephi1 = Bom1830ParagraphBreaks.getParagraphStartVerses("scripture/bofm/1-ne/1")
+        assertEquals(setOf(1, 4, 6, 7, 9, 12, 14, 18, 19, 20), firstNephi1)
+
+        // Alias & shorthand normalization
+        assertEquals(setOf(1), Bom1830ParagraphBreaks.getParagraphStartVerses("scripture/bofm/moroni/10"))
+        assertEquals(setOf(1), Bom1830ParagraphBreaks.getParagraphStartVerses("bofm/moro/10"))
+        assertNull(Bom1830ParagraphBreaks.getParagraphStartVerses("scripture/nt/john/1"))
+
+        // Strict 1830 grouping: 10 verses with breaks at {1, 4, 8} must produce exactly 3 paragraphs
+        val syntheticVerses = (1..10).map { n ->
+            ContentVerse(n, "Verse $n text with plenty of words so a heuristic would normally split it earlier. ".repeat(3))
+        }
+        val grouped = ParagraphModeFormatter.groupVerses(
+            verses = syntheticVerses,
+            type = ContentType.SCRIPTURE,
+            paragraphStartVerses = setOf(1, 4, 8),
+        )
+        assertEquals(3, grouped.size)
+        assertEquals(setOf(1, 2, 3), grouped[0].verseNumbers)
+        assertEquals(setOf(4, 5, 6, 7), grouped[1].verseNumbers)
+        assertEquals(setOf(8, 9, 10), grouped[2].verseNumbers)
+    }
+
+    @Test
+    fun `bundled Joseph Smith Translation Bible asset loads all 65 books and handles Song of Solomon`() {
+        val jstFile = resolveAssetFile(BibleTranslationService.JST_ASSET_PATH)
+        val provider: (String) -> java.io.InputStream? = { path ->
+            if (path == BibleTranslationService.JST_ASSET_PATH) jstFile.inputStream() else null
+        }
+
+        val allBooks = BibleTranslationService.ensureJstLoaded(provider)
+        assertNotNull(allBooks)
+        assertEquals(65, allBooks!!.size)
+
+        // Verify iconic JST passages
+        val john1 = BibleTranslationService.loadChapterVerses(
+            filesDir = null,
+            translation = BibleTranslation.JST,
+            volumeId = "nt",
+            bookId = "john",
+            chapterNum = 1,
+            assetStreamProvider = provider,
+        )
+        assertNotNull(john1)
+        assertTrue(john1!!.first().text.startsWith("In the beginning was the gospel preached through the Son."))
+
+        val gen1 = BibleTranslationService.loadChapterVerses(
+            filesDir = null,
+            translation = BibleTranslation.JST,
+            volumeId = "ot",
+            bookId = "gen",
+            chapterNum = 1,
+            assetStreamProvider = provider,
+        )
+        assertNotNull(gen1)
+        assertTrue(gen1!!.first().text.contains("the Lord spake unto Moses"))
+
+        val cor15 = BibleTranslationService.loadChapterVerses(
+            filesDir = null,
+            translation = BibleTranslation.JST,
+            volumeId = "nt",
+            bookId = "1-cor",
+            chapterNum = 15,
+            assetStreamProvider = provider,
+        )
+        assertNotNull(cor15)
+        assertTrue(cor15!!.any { it.number == 40 && it.text.contains("telestial", ignoreCase = true) })
+
+        // Verify Song of Solomon returns the clear historical note
+        val song1 = BibleTranslationService.loadChapterVerses(
+            filesDir = null,
+            translation = BibleTranslation.JST,
+            volumeId = "ot",
+            bookId = "song",
+            chapterNum = 1,
+            assetStreamProvider = provider,
+        )
+        assertNotNull(song1)
+        assertEquals(1, song1!!.size)
+        assertNull(song1.first().number)
+        assertTrue(song1.first().text.contains("not inspired writings", ignoreCase = true))
     }
 }

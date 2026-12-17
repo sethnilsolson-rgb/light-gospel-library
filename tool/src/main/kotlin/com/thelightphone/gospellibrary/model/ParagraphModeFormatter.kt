@@ -204,15 +204,59 @@ object ParagraphModeFormatter {
     fun groupVerses(
         verses: List<ContentVerse>,
         type: ContentType,
+        paragraphStartVerses: Set<Int>? = null,
     ): List<FlowingParagraph> {
         if (verses.isEmpty()) return emptyList()
         if (!supportsParagraphMode(type)) {
             return verses.mapIndexed { idx, v -> singleParagraph(idx, idx, v, includeInlineNumber = v.number != null) }
         }
         return when (type) {
-            ContentType.SCRIPTURE -> groupScriptureVerses(verses)
+            ContentType.SCRIPTURE -> {
+                if (!paragraphStartVerses.isNullOrEmpty()) {
+                    groupScriptureVersesByBreaks(verses, paragraphStartVerses)
+                } else {
+                    groupScriptureVerses(verses)
+                }
+            }
             else -> groupProseTalks(verses)
         }
+    }
+
+    /**
+     * Groups scripture verses strictly according to an authoritative paragraph-break list
+     * (such as the original 1830 E. B. Grandin Book of Mormon edition).
+     */
+    private fun groupScriptureVersesByBreaks(
+        verses: List<ContentVerse>,
+        paragraphStartVerses: Set<Int>,
+    ): List<FlowingParagraph> {
+        val result = ArrayList<FlowingParagraph>()
+        val buffer = ArrayList<Pair<Int, ContentVerse>>()
+
+        fun flushBuffer() {
+            if (buffer.isEmpty()) return
+            result.add(buildFlowingParagraph(result.size, buffer))
+            buffer.clear()
+        }
+
+        for ((idx, verse) in verses.withIndex()) {
+            val trimmed = verse.text.trim()
+            if (trimmed.isEmpty()) continue
+
+            if (verse.number == null) {
+                flushBuffer()
+                result.add(singleParagraph(result.size, idx, verse, includeInlineNumber = false))
+                continue
+            }
+
+            if (buffer.isNotEmpty() && verse.number in paragraphStartVerses) {
+                flushBuffer()
+            }
+            buffer.add(idx to verse)
+        }
+
+        flushBuffer()
+        return result
     }
 
     private fun groupScriptureVerses(verses: List<ContentVerse>): List<FlowingParagraph> {
