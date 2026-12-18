@@ -90,6 +90,7 @@ class GospelRepository(
     private val userModifiedWheelControls = AtomicBoolean(false)
     private val userModifiedWheelSensitivity = AtomicBoolean(false)
     private val userModifiedWheelAcceleration = AtomicBoolean(false)
+    private val userModifiedWheelInverted = AtomicBoolean(false)
     private val userModifiedBookmarkOnLeft = AtomicBoolean(false)
     private val userModifiedParagraphMode = AtomicBoolean(false)
     private val userModifiedGlobalEnglishDict = AtomicBoolean(false)
@@ -113,6 +114,9 @@ class GospelRepository(
 
     private val _wheelSpinAcceleration = MutableStateFlow(true)
     val wheelSpinAcceleration: StateFlow<Boolean> = _wheelSpinAcceleration.asStateFlow()
+
+    private val _wheelInverted = MutableStateFlow(false)
+    val wheelInverted: StateFlow<Boolean> = _wheelInverted.asStateFlow()
 
     private val _bookmarkOnLeft = MutableStateFlow(true)
     val bookmarkOnLeft: StateFlow<Boolean> = _bookmarkOnLeft.asStateFlow()
@@ -416,6 +420,11 @@ class GospelRepository(
                             key == "wheelSpinAcceleration" -> if (!userModifiedWheelAcceleration.get()) {
                                 _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
                             }
+                            key == "wheelInverted" -> if (!userModifiedWheelInverted.get()) {
+                                val inverted = value.trim().lowercase() == "true"
+                                _wheelInverted.value = inverted
+                                com.thelightphone.gospellibrary.ui.WheelModeSession.inverted = inverted
+                            }
                             key == "bookmarkOnLeft" -> if (!userModifiedBookmarkOnLeft.get()) {
                                 _bookmarkOnLeft.value = value.trim().lowercase() != "false"
                             }
@@ -452,6 +461,7 @@ class GospelRepository(
         wheelControls: Boolean,
         wheelSens: WheelSensitivity,
         wheelAccel: Boolean,
+        wheelInverted: Boolean,
         bookmarkLeft: Boolean,
         globalDict: EnglishDictionaryPack,
         onlineDictEnabled: Boolean,
@@ -472,6 +482,7 @@ class GospelRepository(
                         append("wheelControlsEnabled=").append(wheelControls).append('\n')
                         append("wheelSensitivity=").append(wheelSens.name).append('\n')
                         append("wheelSpinAcceleration=").append(wheelAccel).append('\n')
+                        append("wheelInverted=").append(wheelInverted).append('\n')
                         append("bookmarkOnLeft=").append(bookmarkLeft).append('\n')
                         append("globalEnglishDict=").append(globalDict.id).append('\n')
                         append("onlineEnglishDictEnabled=").append(onlineDictEnabled).append('\n')
@@ -497,6 +508,7 @@ class GospelRepository(
         val wheelSnapshot = _wheelControlsEnabled.value
         val sensSnapshot = _wheelSensitivity.value
         val accelSnapshot = _wheelSpinAcceleration.value
+        val invertedSnapshot = _wheelInverted.value
         val bookmarkLeftSnapshot = _bookmarkOnLeft.value
         val globalDictSnapshot = _globalEnglishDict.value
         val onlineDictSnapshot = _onlineEnglishDictEnabled.value
@@ -512,6 +524,7 @@ class GospelRepository(
                 wheelControls = wheelSnapshot,
                 wheelSens = sensSnapshot,
                 wheelAccel = accelSnapshot,
+                wheelInverted = invertedSnapshot,
                 bookmarkLeft = bookmarkLeftSnapshot,
                 globalDict = globalDictSnapshot,
                 onlineDictEnabled = onlineDictSnapshot,
@@ -578,6 +591,7 @@ class GospelRepository(
         put("wheelControlsEnabled", _wheelControlsEnabled.value.toString())
         put("wheelSensitivity", _wheelSensitivity.value.name)
         put("wheelSpinAcceleration", _wheelSpinAcceleration.value.toString())
+        put("wheelInverted", _wheelInverted.value.toString())
         put("globalEnglishDict", _globalEnglishDict.value.id)
         put("onlineEnglishDictEnabled", _onlineEnglishDictEnabled.value.toString())
         _dictOverrides.value.forEach { (scopeKey, dictId) ->
@@ -625,6 +639,13 @@ class GospelRepository(
                 key == "wheelSpinAcceleration" -> {
                     userModifiedWheelAcceleration.set(true)
                     _wheelSpinAcceleration.value = value.trim().lowercase() != "false"
+                    applied++
+                }
+                key == "wheelInverted" -> {
+                    userModifiedWheelInverted.set(true)
+                    val inverted = value.trim().lowercase() == "true"
+                    _wheelInverted.value = inverted
+                    com.thelightphone.gospellibrary.ui.WheelModeSession.inverted = inverted
                     applied++
                 }
                 key == "globalEnglishDict" -> {
@@ -698,6 +719,17 @@ class GospelRepository(
 
     fun toggleWheelSpinAcceleration() {
         setWheelSpinAcceleration(!_wheelSpinAcceleration.value)
+    }
+
+    fun setWheelInverted(inverted: Boolean) {
+        userModifiedWheelInverted.set(true)
+        _wheelInverted.value = inverted
+        com.thelightphone.gospellibrary.ui.WheelModeSession.inverted = inverted
+        persistCurrentPrefsAsync()
+    }
+
+    fun toggleWheelInverted() {
+        setWheelInverted(!_wheelInverted.value)
     }
 
     fun refreshDownloadedBibleTranslations() {

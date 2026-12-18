@@ -72,6 +72,7 @@ class SettingsViewModel(
     val wheelControlsEnabled: StateFlow<Boolean> = repository.wheelControlsEnabled
     val wheelSensitivity: StateFlow<WheelSensitivity> = repository.wheelSensitivity
     val wheelSpinAcceleration: StateFlow<Boolean> = repository.wheelSpinAcceleration
+    val wheelInverted: StateFlow<Boolean> = repository.wheelInverted
     val bookmarkOnLeft: StateFlow<Boolean> = repository.bookmarkOnLeft
     val globalEnglishDict: StateFlow<EnglishDictionaryPack> = repository.globalEnglishDict
     val onlineEnglishDictEnabled: StateFlow<Boolean> = repository.onlineEnglishDictEnabled
@@ -367,6 +368,10 @@ class SettingsViewModel(
     fun toggleWheelSpinAcceleration() {
         repository.toggleWheelSpinAcceleration()
     }
+
+    fun toggleWheelInverted() {
+        repository.toggleWheelInverted()
+    }
 }
 
 class SettingsScreen(
@@ -437,6 +442,7 @@ class SettingsScreen(
         val wheelControlsEnabled by viewModel.wheelControlsEnabled.collectAsState()
         val wheelSensitivity by viewModel.wheelSensitivity.collectAsState()
         val wheelSpinAcceleration by viewModel.wheelSpinAcceleration.collectAsState()
+        val wheelInverted by viewModel.wheelInverted.collectAsState()
         val bookmarkOnLeft by viewModel.bookmarkOnLeft.collectAsState()
         val globalEnglishDict by viewModel.globalEnglishDict.collectAsState()
         val onlineEnglishDictEnabled by viewModel.onlineEnglishDictEnabled.collectAsState()
@@ -768,6 +774,44 @@ class SettingsScreen(
                                 label = if (wheelSpinAcceleration) "ON" else "OFF",
                                 highlighted = wheelSpinAcceleration,
                                 onClick = { viewModel.toggleWheelSpinAcceleration() }
+                            )
+                        }
+
+                        // INVERT WHEEL DIRECTION
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable { viewModel.toggleWheelInverted() }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = "Invert Wheel Direction",
+                                    variant = LightTextVariant.Subheading
+                                )
+                                LightText(
+                                    text = if (wheelInverted) {
+                                        "Inverted — turning the wheel up scrolls down, turning down scrolls up."
+                                    } else {
+                                        "Standard — turning the wheel up scrolls up, turning down scrolls down."
+                                    },
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = if (wheelInverted) "ON" else "OFF",
+                                highlighted = wheelInverted,
+                                onClick = { viewModel.toggleWheelInverted() }
                             )
                         }
 
