@@ -45,6 +45,7 @@ val gospelExportStudyJob: LightJobHandler = { ctx, _ ->
         assetStreamProvider = { path -> ctx.readAsset(path).inputStream() },
         filesDir = ctx.filesDir,
     )
+    GospelStudyBackup.syncWithDashboard(repo)
     val bookmarks = repo.getAllBookmarksSync()
     val notes = repo.getAllNotesSync()
     val highlights = repo.getAllHighlightsSync()
@@ -59,12 +60,13 @@ val gospelExportStudyJob: LightJobHandler = { ctx, _ ->
         settings = settings,
         studyBooksDir = studyBooksDir,
     )
+    GospelStudyBackup.cleanOldExportZips(ctx.filesDir, GOSPEL_EXPORT_JOB_KEY)
     val dateStamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
     val fileName = "GospelLibrary-FullBackup-$dateStamp.zip"
     ctx.fileShare.writeBytes("$GOSPEL_EXPORT_JOB_KEY/$fileName", zipBytes)
     LightJobResult.Success(
         outputFilePath = fileName,
-        message = "Exported ${notes.size} notes, ${bookmarks.size} bookmarks, and ${settings.size} settings.",
+        message = "Exported ${notes.size} notes, ${bookmarks.size} bookmarks, ${highlights.size} highlights, and ${settings.size} settings.",
     )
 }
 
@@ -90,24 +92,26 @@ object ToolEntryPoint : LightEntryPoint {
         roots = listOf(
             ClientLeafNode(
                 FileBrowserSpec(
-                    label = "Study Notes & Bookmarks Backup",
+                    label = "Study Backup (Auto-Synced)",
                     path = "study_backup",
+                    headerText = "Automatically updated whenever you save notes, bookmarks, highlights, or change settings. Included in LightOS Cloud Backups — download gospel_study_backup.json or readable Gospel_Library_Notes.md anytime.",
                 ),
                 canBeBackedUp = true,
             ),
             ClientLeafNode(
                 FileBrowserSpec(
-                    label = "Import Study Backup (.json / .zip)",
+                    label = "Restore / Import Backup",
                     path = "import",
+                    headerText = "Upload a GospelLibrary-FullBackup .zip or gospel_study_backup.json here from the Light Phone Dashboard to restore notes, underlines, bookmarks, highlights, reading progress, and settings (duplicates are skipped automatically).",
                 ),
                 canBeBackedUp = false,
             ),
             ClientLeafNode(
                 JobSpec(
-                    label = "Export Notes & Bookmarks (.zip)",
+                    label = "Export Full Backup (.zip)",
                     path = GOSPEL_EXPORT_JOB_KEY,
-                    headerText = "Packages all bookmarks, underlined passages, and study notes (JSON + Markdown) into a .zip file ready to download over USB.",
-                    buttonText = "Export Study ZIP",
+                    headerText = "Packages all study notes, underlined passages, bookmarks, highlights, reading progress, and preferences (Paragraph Mode, Home shortcuts, wheel & dictionaries) into a portable .zip (JSON + Markdown) ready to download from the Light Phone Dashboard.",
+                    buttonText = "Export Backup ZIP",
                 ),
             ),
         ),
@@ -116,7 +120,7 @@ object ToolEntryPoint : LightEntryPoint {
     override suspend fun onToolManagerDataUpdate() {
         super.onToolManagerDataUpdate()
         GospelRepository.peekInstance()?.let { repo ->
-            GospelStudyBackup.processUsbImportFolder(repo)
+            GospelStudyBackup.syncWithDashboard(repo)
         }
         _usbUpdateCount.value = System.currentTimeMillis()
     }

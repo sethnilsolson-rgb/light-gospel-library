@@ -4,8 +4,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
 import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.Bom1830ParagraphBreaks
+import com.thelightphone.gospellibrary.data.GospelBackupMirrorStatus
 import com.thelightphone.gospellibrary.data.GospelStudyBackup
+import com.thelightphone.gospellibrary.data.GospelStudyImportResult
 import com.thelightphone.gospellibrary.data.LanguageDictionaryService
+import com.thelightphone.toolmanager.ClientLeafNode
+import com.thelightphone.toolmanager.FileBrowserSpec
+import com.thelightphone.toolmanager.JobSpec
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.HighlightEntity
 import com.thelightphone.gospellibrary.db.LastReadEntity
@@ -515,5 +520,123 @@ class ParagraphAndDictionaryBackupTest {
         val onlyOne = StudySessionReducer.closeOtherScreens(closedActive)
         assertEquals(1, onlyOne.screens.size)
         assertTrue(onlyOne.canAddScreen)
+    }
+
+    @Test
+    fun `Light Phone Dashboard manifest exposes auto-synced backup, import, and zip export`() {
+        val manifest = ToolEntryPoint.getToolManagerManifest()
+        assertEquals("Gospel Library", manifest.title)
+        val leaves = manifest.roots.filterIsInstance<ClientLeafNode>()
+        assertEquals(3, leaves.size)
+
+        val studyBackupLeaf = leaves.first { (it.spec as? FileBrowserSpec)?.path == "study_backup" }
+        assertTrue(studyBackupLeaf.canBeBackedUp)
+        assertFalse((studyBackupLeaf.spec as FileBrowserSpec).headerText.isNullOrBlank())
+
+        val importLeaf = leaves.first { (it.spec as? FileBrowserSpec)?.path == "import" }
+        assertFalse(importLeaf.canBeBackedUp)
+        assertFalse((importLeaf.spec as FileBrowserSpec).headerText.isNullOrBlank())
+
+        val exportLeaf = leaves.first { (it.spec as? JobSpec)?.path == GOSPEL_EXPORT_JOB_KEY }
+        assertFalse((exportLeaf.spec as JobSpec).headerText.isNullOrBlank())
+    }
+
+    @Test
+    fun `hasExternalMirrorUpdate detects Cloud Backup restores and external Dashboard replacements`() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "gospel-dash-test-${System.nanoTime()}")
+        tempDir.mkdirs()
+        try {
+            // Fresh install with no mirror yet -> no external update
+            assertFalse(GospelStudyBackup.hasExternalMirrorUpdate(tempDir))
+
+            // Simulate LightOS Cloud Backup restoring study_backup/gospel_study_backup.json
+            // without an internal gospel_backup_mirror.meta file
+            val mirrorDir = GospelStudyBackup.studyBackupDir(tempDir)
+            val mirrorJsonFile = File(mirrorDir, GospelStudyBackup.BACKUP_JSON_NAME)
+            val restoredPayload = GospelStudyBackup.encodeBackupJson(
+                bookmarks = listOf(
+                    BookmarkEntity(
+                        contentId = "scripture/bofm/1-ne/3",
+                        title = "1 Nephi 3:7",
+                        snippet = "I will go and do",
+                        verseNumber = 7,
+                        scrollPermille = 150,
+                    )
+                ),
+                notes = emptyList(),
+            ).toByteArray(Charsets.UTF_8)
+            mirrorJsonFile.writeBytes(restoredPayload)
+            assertTrue(GospelStudyBackup.hasExternalMirrorUpdate(tempDir))
+
+            // Once Gospel Library records its baseline SHA-256 meta, local state is in sync
+            GospelStudyBackup.mirrorMetaFile(tempDir)
+                .writeText(GospelStudyBackup.sha256Hex(restoredPayload), Charsets.UTF_8)
+            assertFalse(GospelStudyBackup.hasExternalMirrorUpdate(tempDir))
+
+            // If user replaces study_backup/gospel_study_backup.json via Light Phone Dashboard,
+            // hash changes and is detected immediately
+            val updatedPayload = GospelStudyBackup.encodeBackupJson(
+                bookmarks = emptyList(),
+                notes = listOf(
+                    NoteEntity(
+                        contentId = "scripture/bofm/moro/10",
+                        bookTitle = "Moroni",
+                        chapterTitle = "Moroni 10",
+                        anchorsEncoded = "4:0:5",
+                        quotedText = "ask God",
+                        noteText = "Promise of Moroni",
+                    )
+                ),
+            ).toByteArray(Charsets.UTF_8)
+            mirrorJsonFile.writeBytes(updatedPayload)
+            assertTrue(GospelStudyBackup.hasExternalMirrorUpdate(tempDir))
+
+            // Old export zip cleanup removes stale archives cleanly
+            val exportDir = File(GospelStudyBackup.sharedRoot(tempDir), GOSPEL_EXPORT_JOB_KEY)
+            exportDir.mkdirs()
+            val oldZip = File(exportDir, "GospelLibrary-FullBackup-2026-01-01.zip").apply {
+                writeText("old")
+            }
+            val keepTxt = File(exportDir, "notes.txt").apply { writeText("keep") }
+            GospelStudyBackup.cleanOldExportZips(tempDir, GOSPEL_EXPORT_JOB_KEY)
+            assertFalse(oldZip.exists())
+            assertTrue(keepTxt.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `export ZIP README directs users to Light Phone Dashboard and mirror status formats cleanly`() {
+        val zipBytes = GospelStudyBackup.exportStudyZipBytes(
+            bookmarks = emptyList(),
+            notes = emptyList(),
+        )
+        var readmeText: String? = null
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "README.txt") {
+                    readmeText = zis.readBytes().toString(Charsets.UTF_8)
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        assertNotNull(readmeText)
+        val resolvedReadme = requireNotNull(readmeText)
+        assertTrue(resolvedReadme.contains("Light Phone Dashboard"))
+        assertTrue(resolvedReadme.contains("Restore / Import Backup"))
+
+        assertEquals("No notes or bookmarks yet", GospelBackupMirrorStatus().countsSummary())
+        assertEquals(
+            "2 notes · 1 bookmark · 3 highlights",
+            GospelBackupMirrorStatus(noteCount = 2, bookmarkCount = 1, highlightCount = 3).countsSummary(),
+        )
+
+        val combined = GospelStudyImportResult(notesAdded = 1, filesProcessed = 1) +
+            GospelStudyImportResult(bookmarksAdded = 2, filesProcessed = 1)
+        assertTrue(combined.hasChanges)
+        assertEquals("Restored 1 note, 2 bookmarks", combined.summaryText())
     }
 }

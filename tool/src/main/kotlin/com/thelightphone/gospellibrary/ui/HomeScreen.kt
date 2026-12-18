@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.thelightphone.gospellibrary.ToolEntryPoint
 import com.thelightphone.gospellibrary.data.ComeFollowMeData
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.GospelStudyBackup
@@ -92,6 +93,7 @@ class HomeScreenViewModel(
     private var bookmarkJob: Job? = null
     private var noteCountJob: Job? = null
     private var comeFollowMeJob: Job? = null
+    private var dashboardSyncJob: Job? = null
     private var hasSyncedOnLaunch = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -132,17 +134,27 @@ class HomeScreenViewModel(
             }
         }
 
+        dashboardSyncJob?.cancel()
+        dashboardSyncJob = viewModelScope.launch {
+            var lastSeen = ToolEntryPoint.usbUpdateCount.value
+            ToolEntryPoint.usbUpdateCount.collect { tick ->
+                if (tick != lastSeen && tick > 0L) {
+                    lastSeen = tick
+                    GospelStudyBackup.syncWithDashboard(repository)
+                }
+            }
+        }
+
         if (!hasSyncedOnLaunch) {
             hasSyncedOnLaunch = true
             viewModelScope.launch {
                 repository.cleanupOctober2024()
-                GospelStudyBackup.processUsbImportFolder(repository)
-                GospelStudyBackup.syncSharedBackupMirror(repository)
+                GospelStudyBackup.syncWithDashboard(repository)
                 repository.syncConferenceIfOnline()
             }
         } else {
             viewModelScope.launch {
-                GospelStudyBackup.processUsbImportFolder(repository)
+                GospelStudyBackup.syncWithDashboard(repository)
             }
         }
     }

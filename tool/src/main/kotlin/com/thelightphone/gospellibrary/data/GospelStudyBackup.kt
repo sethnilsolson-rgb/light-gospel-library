@@ -15,6 +15,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,6 +73,22 @@ data class GospelStudyBackupDto(
     val settings: Map<String, String> = emptyMap(),
 )
 
+data class GospelBackupMirrorStatus(
+    val noteCount: Int = 0,
+    val bookmarkCount: Int = 0,
+    val highlightCount: Int = 0,
+    val lastSyncedEpochMs: Long? = null,
+    val hasPendingImport: Boolean = false,
+) {
+    fun countsSummary(): String {
+        val parts = mutableListOf<String>()
+        if (noteCount > 0) parts += "$noteCount note${if (noteCount == 1) "" else "s"}"
+        if (bookmarkCount > 0) parts += "$bookmarkCount bookmark${if (bookmarkCount == 1) "" else "s"}"
+        if (highlightCount > 0) parts += "$highlightCount highlight${if (highlightCount == 1) "" else "s"}"
+        return if (parts.isEmpty()) "No notes or bookmarks yet" else parts.joinToString(" · ")
+    }
+}
+
 data class GospelStudyImportResult(
     val bookmarksAdded: Int = 0,
     val notesAdded: Int = 0,
@@ -80,6 +97,23 @@ data class GospelStudyImportResult(
     val studyFilesAdded: Int = 0,
     val filesProcessed: Int = 0,
 ) {
+    val hasChanges: Boolean
+        get() = bookmarksAdded > 0 ||
+            notesAdded > 0 ||
+            highlightsAdded > 0 ||
+            settingsRestored > 0 ||
+            studyFilesAdded > 0
+
+    operator fun plus(other: GospelStudyImportResult): GospelStudyImportResult =
+        GospelStudyImportResult(
+            bookmarksAdded = bookmarksAdded + other.bookmarksAdded,
+            notesAdded = notesAdded + other.notesAdded,
+            highlightsAdded = highlightsAdded + other.highlightsAdded,
+            settingsRestored = settingsRestored + other.settingsRestored,
+            studyFilesAdded = studyFilesAdded + other.studyFilesAdded,
+            filesProcessed = filesProcessed + other.filesProcessed,
+        )
+
     fun summaryText(): String {
         val parts = mutableListOf<String>()
         if (notesAdded > 0) parts += "$notesAdded note${if (notesAdded == 1) "" else "s"}"
@@ -96,15 +130,17 @@ data class GospelStudyImportResult(
 }
 
 /**
- * Handles portable JSON v2 + Markdown + ZIP export, deduplicated restore, and LightOS USB Dashboard /
- * Cloud Backup / Wi-Fi Transfer mirroring (`files/shared/study_backup/`, `files/shared/study_books/`,
+ * Handles portable JSON v2 + Markdown + ZIP export, deduplicated restore, and Light Phone Dashboard /
+ * LightOS Cloud Backup mirroring (`files/shared/study_backup/`, `files/shared/study_books/`,
  * and `files/shared/import/`) for Gospel Library study notes, underlined passages, bookmarks,
- * highlights, reading progress, per-volume/per-book dictionary preferences, and custom study files.
+ * highlights, reading progress, home shortcuts, per-volume/per-book dictionary preferences, and
+ * custom study files.
  */
 object GospelStudyBackup {
 
     const val BACKUP_JSON_NAME = "gospel_study_backup.json"
     const val BACKUP_MD_NAME = "Gospel_Library_Notes.md"
+    internal const val MIRROR_META_NAME = "gospel_backup_mirror.meta"
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -126,6 +162,42 @@ object GospelStudyBackup {
 
     fun importDir(filesDir: File): File =
         File(sharedRoot(filesDir), "import").apply { if (!exists()) mkdirs() }
+
+    /**
+     * Internal-only metadata file (stored outside `files/shared/` so LightOS Cloud Backups do NOT
+     * mirror it). Tracks the SHA-256 of the last `study_backup/gospel_study_backup.json` written by
+     * this device so we can distinguish local deletions from external restores (LightOS Cloud Backup
+     * or Dashboard file replacement).
+     */
+    fun mirrorMetaFile(filesDir: File): File = File(filesDir, MIRROR_META_NAME)
+
+    internal fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /**
+     * Returns true when `files/shared/study_backup/gospel_study_backup.json` exists and differs
+     * from the last mirror written by this install (for example, after a LightOS Cloud Backup
+     * restore on a new device or a manual upload into `study_backup/` via Light Phone Dashboard).
+     */
+    fun hasExternalMirrorUpdate(filesDir: File): Boolean {
+        val mirrorJson = File(studyBackupDir(filesDir), BACKUP_JSON_NAME)
+        if (!mirrorJson.isFile || mirrorJson.length() == 0L) return false
+        val expectedHash = runCatching {
+            mirrorMetaFile(filesDir).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
+        }.getOrNull()
+        val actualHash = runCatching { sha256Hex(mirrorJson.readBytes()) }.getOrNull() ?: return false
+        return expectedHash == null || expectedHash != actualHash
+    }
+
+    fun cleanOldExportZips(filesDir: File, exportSubdir: String) {
+        val dir = File(sharedRoot(filesDir), exportSubdir)
+        if (!dir.isDirectory) return
+        dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".zip", ignoreCase = true) }
+            ?.forEach { runCatching { it.delete() } }
+    }
 
     fun encodeBackupJson(
         bookmarks: List<BookmarkEntity>,
@@ -265,14 +337,15 @@ object GospelStudyBackup {
             appendLine("Notes:        ${notes.size}")
             appendLine("Bookmarks:    ${bookmarks.size}")
             appendLine("Highlights:   ${highlights.size}")
-            appendLine("Settings:     ${settings.size} (including Paragraph Mode & per-volume/book dictionaries)")
+            appendLine("Settings:     ${settings.size} (Paragraph Mode, Home shortcuts, wheel & dictionaries)")
             if (studyFiles.isNotEmpty()) {
                 appendLine("Study Files:  ${studyFiles.size}")
             }
             appendLine()
-            appendLine("To restore into any Gospel Library build:")
-            appendLine("  1. Open Settings -> Backup & Transfer (Wi-Fi) and upload this .zip, OR")
-            appendLine("  2. Drop this .zip (or $BACKUP_JSON_NAME) into Gospel Library's Import folder on USB Dashboard.")
+            appendLine("To restore on any Light Phone via the Light Phone Dashboard:")
+            appendLine("  1. Connect your phone to the Light Phone Dashboard (Tool Manager) and select Gospel Library.")
+            appendLine("  2. Open \"Restore / Import Backup\" and upload this .zip (or $BACKUP_JSON_NAME).")
+            appendLine("  3. Open Gospel Library (or tap \"Sync Now\" in Settings -> Backup & Restore).")
         }
 
         val baos = ByteArrayOutputStream()
@@ -360,7 +433,7 @@ object GospelStudyBackup {
 
     /**
      * Restores an uploaded `.zip` or `.json` backup (or saves a custom `.txt`/`.md` study file)
-     * directly into [repository]. Used by both Wi-Fi Backup & Transfer and USB Import.
+     * directly into [repository]. Used by Light Phone Dashboard Import.
      */
     suspend fun restoreUploadedBytes(
         fileName: String,
@@ -381,7 +454,7 @@ object GospelStudyBackup {
         when (ext) {
             "json" -> {
                 val dto = decodeBackupJson(bytes.toString(Charsets.UTF_8))
-                val res = repository.importStudyBackup(dto)
+                val res = repository.importStudyBackup(dto, includeSettings = true)
                 bookmarksAdded += res.bookmarksAdded
                 notesAdded += res.notesAdded
                 highlightsAdded += res.highlightsAdded
@@ -399,7 +472,7 @@ object GospelStudyBackup {
                                 name.endsWith(".json", ignoreCase = true) -> {
                                     runCatching {
                                         val dto = decodeBackupJson(entryBytes.toString(Charsets.UTF_8))
-                                        val res = repository.importStudyBackup(dto)
+                                        val res = repository.importStudyBackup(dto, includeSettings = true)
                                         bookmarksAdded += res.bookmarksAdded
                                         notesAdded += res.notesAdded
                                         highlightsAdded += res.highlightsAdded
@@ -432,7 +505,7 @@ object GospelStudyBackup {
         }
 
         if (processed > 0) {
-            syncSharedBackupMirror(repository)
+            writeMirrorFilesInternal(repository)
         }
 
         GospelStudyImportResult(
@@ -445,8 +518,50 @@ object GospelStudyBackup {
         )
     }
 
+    /**
+     * Checks `files/shared/study_backup/gospel_study_backup.json` for external updates (such as a
+     * LightOS Cloud Backup restore on a fresh install or a file uploaded directly into `study_backup/`
+     * from the Light Phone Dashboard) and imports them deduplicated before the mirror can ever be
+     * overwritten.
+     */
+    suspend fun restoreFromStudyBackupMirrorIfNeeded(
+        repository: GospelRepository,
+    ): GospelStudyImportResult = withContext(Dispatchers.IO) {
+        val filesDir = repository.filesDirOrNull() ?: return@withContext GospelStudyImportResult()
+        importMutex.withLock {
+            restoreExternalMirrorLocked(filesDir, repository)
+        }
+    }
+
+    private suspend fun restoreExternalMirrorLocked(
+        filesDir: File,
+        repository: GospelRepository,
+    ): GospelStudyImportResult {
+        if (!hasExternalMirrorUpdate(filesDir)) return GospelStudyImportResult()
+        val mirrorJson = File(studyBackupDir(filesDir), BACKUP_JSON_NAME)
+        val raw = runCatching { mirrorJson.readText(Charsets.UTF_8) }.getOrNull()
+            ?: return GospelStudyImportResult()
+        val dto = runCatching { decodeBackupJson(raw) }.getOrNull()
+            ?: return GospelStudyImportResult()
+        // Restore portable settings automatically on fresh installs (no reader_prefs.txt yet)
+        // or when the user replaced the mirror after we had already established a baseline hash.
+        val hasMetaBaseline = mirrorMetaFile(filesDir).isFile
+        val shouldApplySettings = hasMetaBaseline || !repository.hasSavedPrefsOnDisk()
+        return repository.importStudyBackup(dto, includeSettings = shouldApplySettings)
+    }
+
     suspend fun syncSharedBackupMirror(repository: GospelRepository) = withContext(Dispatchers.IO) {
         val filesDir = repository.filesDirOrNull() ?: return@withContext
+        // Safety guard: never overwrite an externally restored mirror (e.g., LightOS Cloud Backup)
+        // with an empty local DB before importing its contents first.
+        if (hasExternalMirrorUpdate(filesDir)) {
+            restoreFromStudyBackupMirrorIfNeeded(repository)
+        }
+        writeMirrorFilesInternal(repository)
+    }
+
+    private suspend fun writeMirrorFilesInternal(repository: GospelRepository) {
+        val filesDir = repository.filesDirOrNull() ?: return
         mirrorMutex.withLock {
             runCatching {
                 val dir = studyBackupDir(filesDir)
@@ -455,19 +570,21 @@ object GospelStudyBackup {
                 val highlights = repository.getAllHighlightsSync()
                 val lastRead = repository.getLastReadSync()
                 val settings = repository.getPortableSettingsSync()
-                writeAtomically(
-                    File(dir, BACKUP_JSON_NAME),
-                    encodeBackupJson(
-                        bookmarks = bookmarks,
-                        notes = notes,
-                        highlights = highlights,
-                        lastRead = lastRead,
-                        settings = settings,
-                    ).toByteArray(Charsets.UTF_8),
-                )
+                val jsonBytes = encodeBackupJson(
+                    bookmarks = bookmarks,
+                    notes = notes,
+                    highlights = highlights,
+                    lastRead = lastRead,
+                    settings = settings,
+                ).toByteArray(Charsets.UTF_8)
+                writeAtomically(File(dir, BACKUP_JSON_NAME), jsonBytes)
                 writeAtomically(
                     File(dir, BACKUP_MD_NAME),
                     renderStudyMarkdown(bookmarks, notes).toByteArray(Charsets.UTF_8),
+                )
+                writeAtomically(
+                    mirrorMetaFile(filesDir),
+                    sha256Hex(jsonBytes).toByteArray(Charsets.UTF_8),
                 )
             }
         }
@@ -515,6 +632,42 @@ object GospelStudyBackup {
                     filesProcessed = filesProcessed,
                 )
             }
+        }
+
+    /**
+     * Full bidirectional sync with the Light Phone Dashboard & LightOS Cloud Backup folders:
+     * 1. Restores any externally restored `study_backup/gospel_study_backup.json` (Cloud Backup / Dashboard).
+     * 2. Processes any `.zip` / `.json` / `.txt` / `.md` dropped into `import/` via Dashboard.
+     * 3. Refreshes `study_backup/gospel_study_backup.json` and `Gospel_Library_Notes.md`.
+     */
+    suspend fun syncWithDashboard(repository: GospelRepository): GospelStudyImportResult =
+        withContext(Dispatchers.IO) {
+            val mirrorRestored = restoreFromStudyBackupMirrorIfNeeded(repository)
+            val importRestored = processUsbImportFolder(repository)
+            writeMirrorFilesInternal(repository)
+            mirrorRestored + importRestored
+        }
+
+    suspend fun getMirrorStatus(repository: GospelRepository): GospelBackupMirrorStatus =
+        withContext(Dispatchers.IO) {
+            val filesDir = repository.filesDirOrNull()
+            val notes = repository.getAllNotesSync().size
+            val bookmarks = repository.getAllBookmarksSync().size
+            val highlights = repository.getAllHighlightsSync().size
+            val mirrorFile = filesDir?.let { File(studyBackupDir(it), BACKUP_JSON_NAME) }
+            val lastSynced = mirrorFile?.takeIf { it.isFile && it.length() > 0L }?.lastModified()
+            val pendingImport = filesDir?.let { dir ->
+                val hasDropFiles = importDir(dir).walkTopDown()
+                    .any { it.isFile && !it.name.startsWith(".") }
+                hasDropFiles || hasExternalMirrorUpdate(dir)
+            } ?: false
+            GospelBackupMirrorStatus(
+                noteCount = notes,
+                bookmarkCount = bookmarks,
+                highlightCount = highlights,
+                lastSyncedEpochMs = lastSynced,
+                hasPendingImport = pendingImport,
+            )
         }
 
     private fun sanitizeFileName(raw: String): String {

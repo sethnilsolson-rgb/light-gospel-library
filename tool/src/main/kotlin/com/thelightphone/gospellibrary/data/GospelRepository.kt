@@ -583,10 +583,15 @@ class GospelRepository(
             globalDictId = _globalEnglishDict.value.id,
         )
 
+    fun hasSavedPrefsOnDisk(): Boolean = prefsFile()?.isFile == true
+
     fun getPortableSettingsSync(): Map<String, String> = buildMap {
         put("pageMode", _pageMode.value.name)
         put("paragraphMode", _paragraphMode.value.toString())
         put("fontSize", _fontSize.value.name)
+        put("homeShortcut1", _homeShortcut1.value.serialize())
+        put("homeShortcut2", _homeShortcut2.value.serialize())
+        put("bibleTranslation", _activeBibleTranslation.value.id)
         put("bookmarkOnLeft", _bookmarkOnLeft.value.toString())
         put("wheelControlsEnabled", _wheelControlsEnabled.value.toString())
         put("wheelSensitivity", _wheelSensitivity.value.name)
@@ -620,6 +625,24 @@ class GospelRepository(
                     userModifiedFontSize.set(true)
                     _fontSize.value = ReaderFontSize.fromName(value)
                     applied++
+                }
+                key == "homeShortcut1" -> {
+                    userModifiedShortcut1.set(true)
+                    _homeShortcut1.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_PRIMARY)
+                    applied++
+                }
+                key == "homeShortcut2" -> {
+                    userModifiedShortcut2.set(true)
+                    _homeShortcut2.value = HomeShortcut.deserialize(value, HomeShortcut.DEFAULT_SECONDARY)
+                    applied++
+                }
+                key == "bibleTranslation" -> {
+                    val parsed = BibleTranslation.fromId(value)
+                    if (BibleTranslationService.isDownloaded(appFilesDir, parsed)) {
+                        userModifiedBibleTranslation.set(true)
+                        _activeBibleTranslation.value = parsed
+                        applied++
+                    }
                 }
                 key == "bookmarkOnLeft" -> {
                     userModifiedBookmarkOnLeft.set(true)
@@ -934,7 +957,10 @@ class GospelRepository(
         database.lastReadDao().getLastReadSync()
     }
 
-    suspend fun importStudyBackup(dto: GospelStudyBackupDto): GospelStudyImportResult = withContext(Dispatchers.IO) {
+    suspend fun importStudyBackup(
+        dto: GospelStudyBackupDto,
+        includeSettings: Boolean = true,
+    ): GospelStudyImportResult = withContext(Dispatchers.IO) {
         val newBookmarks = GospelStudyBackup.filterNewBookmarks(
             existing = database.bookmarkDao().getAllBookmarksSync(),
             incoming = dto.bookmarks,
@@ -968,7 +994,7 @@ class GospelRepository(
             }
         }
 
-        val settingsRestored = applyPortableSettings(dto.settings)
+        val settingsRestored = if (includeSettings) applyPortableSettings(dto.settings) else 0
 
         GospelStudyImportResult(
             bookmarksAdded = newBookmarks.size,

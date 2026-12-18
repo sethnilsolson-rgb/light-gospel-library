@@ -21,8 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.thelightphone.gospellibrary.ToolEntryPoint
+import com.thelightphone.gospellibrary.data.GospelBackupMirrorStatus
 import com.thelightphone.gospellibrary.data.GospelRepository
-import com.thelightphone.gospellibrary.data.GospelWifiTransferServer
+import com.thelightphone.gospellibrary.data.GospelStudyBackup
 import com.thelightphone.gospellibrary.db.DownloadedLanguageEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.model.BibleTranslation
@@ -55,6 +57,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class SettingsViewModel(
@@ -94,23 +98,24 @@ class SettingsViewModel(
     private val _errorText = MutableStateFlow<String?>(null)
     val errorText: StateFlow<String?> = _errorText.asStateFlow()
 
-    private var wifiServer: GospelWifiTransferServer? = null
-    private val _wifiServerUrl = MutableStateFlow<String?>(null)
-    val wifiServerUrl: StateFlow<String?> = _wifiServerUrl.asStateFlow()
+    private val _backupStatus = MutableStateFlow(GospelBackupMirrorStatus())
+    val backupStatus: StateFlow<GospelBackupMirrorStatus> = _backupStatus.asStateFlow()
 
-    private val _wifiServerError = MutableStateFlow<String?>(null)
-    val wifiServerError: StateFlow<String?> = _wifiServerError.asStateFlow()
+    private val _backupSyncing = MutableStateFlow(false)
+    val backupSyncing: StateFlow<Boolean> = _backupSyncing.asStateFlow()
 
-    private val _wifiEvents = MutableStateFlow<List<String>>(emptyList())
-    val wifiEvents: StateFlow<List<String>> = _wifiEvents.asStateFlow()
+    private val _backupStatusMessage = MutableStateFlow<String?>(null)
+    val backupStatusMessage: StateFlow<String?> = _backupStatusMessage.asStateFlow()
 
     private var languagesJob: Job? = null
     private var activeLangJob: Job? = null
+    private var dashboardUpdateJob: Job? = null
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         repository.refreshDownloadedBibleTranslations()
         viewModelScope.launch { repository.refreshEnglishDictCounts() }
+        refreshBackupStatus()
 
         languagesJob?.cancel()
         languagesJob = viewModelScope.launch {
@@ -125,36 +130,46 @@ class SettingsViewModel(
                 _activeLanguageCode.value = code
             }
         }
-    }
 
-    override fun onCleared() {
-        stopWifiBackupServer()
-        super.onCleared()
-    }
-
-    fun toggleWifiBackupServer() {
-        if (_wifiServerUrl.value != null) {
-            stopWifiBackupServer()
-        } else {
-            _wifiServerError.value = null
-            val server = GospelWifiTransferServer(repository) { msg ->
-                _wifiEvents.value = (listOf(msg) + _wifiEvents.value).take(5)
-            }
-            val started = server.start()
-            started.onSuccess { url ->
-                wifiServer = server
-                _wifiServerUrl.value = url
-            }.onFailure { err ->
-                server.stop()
-                _wifiServerError.value = err.message ?: "Unable to start Wi-Fi backup server."
+        dashboardUpdateJob?.cancel()
+        dashboardUpdateJob = viewModelScope.launch {
+            var lastSeen = ToolEntryPoint.usbUpdateCount.value
+            ToolEntryPoint.usbUpdateCount.collect { tick ->
+                if (tick != lastSeen && tick > 0L) {
+                    lastSeen = tick
+                    val imported = GospelStudyBackup.syncWithDashboard(repository)
+                    _backupStatus.value = GospelStudyBackup.getMirrorStatus(repository)
+                    if (imported.hasChanges) {
+                        _backupStatusMessage.value = imported.summaryText()
+                    }
+                }
             }
         }
     }
 
-    fun stopWifiBackupServer() {
-        wifiServer?.stop()
-        wifiServer = null
-        _wifiServerUrl.value = null
+    fun refreshBackupStatus() {
+        viewModelScope.launch {
+            _backupStatus.value = GospelStudyBackup.getMirrorStatus(repository)
+        }
+    }
+
+    fun syncDashboardBackupNow() {
+        if (_backupSyncing.value) return
+        viewModelScope.launch {
+            _backupSyncing.value = true
+            try {
+                val result = GospelStudyBackup.syncWithDashboard(repository)
+                val status = GospelStudyBackup.getMirrorStatus(repository)
+                _backupStatus.value = status
+                _backupStatusMessage.value = if (result.hasChanges) {
+                    result.summaryText()
+                } else {
+                    "Synced for Light Dashboard (${status.countsSummary()})"
+                }
+            } finally {
+                _backupSyncing.value = false
+            }
+        }
     }
 
     fun toggleParagraphMode() {
@@ -448,9 +463,9 @@ class SettingsScreen(
         val onlineEnglishDictEnabled by viewModel.onlineEnglishDictEnabled.collectAsState()
         val dictOverrides by viewModel.dictOverrides.collectAsState()
         val englishDictCounts by viewModel.englishDictCounts.collectAsState()
-        val wifiServerUrl by viewModel.wifiServerUrl.collectAsState()
-        val wifiServerError by viewModel.wifiServerError.collectAsState()
-        val wifiEvents by viewModel.wifiEvents.collectAsState()
+        val backupStatus by viewModel.backupStatus.collectAsState()
+        val backupSyncing by viewModel.backupSyncing.collectAsState()
+        val backupStatusMessage by viewModel.backupStatusMessage.collectAsState()
         val homeShortcut1 by viewModel.homeShortcut1.collectAsState()
         val homeShortcut2 by viewModel.homeShortcut2.collectAsState()
         val downloadedBibleTranslations by viewModel.downloadedBibleTranslations.collectAsState()
@@ -815,6 +830,14 @@ class SettingsScreen(
                             )
                         }
 
+                        // LIGHT PHONE DASHBOARD & CLOUD BACKUP
+                        LightText(
+                            text = "BACKUP & RESTORE",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 8.dp)
+                        )
+
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -822,7 +845,7 @@ class SettingsScreen(
                                 .border(
                                     width = 1.dp,
                                     color = LightThemeTokens.colors.content.copy(
-                                        alpha = if (wifiServerUrl != null) 0.9f else 0.4f
+                                        alpha = if (backupStatus.hasPendingImport) 0.9f else 0.4f
                                     ),
                                     shape = RoundedCornerShape(4.dp)
                                 )
@@ -834,43 +857,49 @@ class SettingsScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     LightText(
-                                        text = "Backup & Transfer (Wi-Fi / USB)",
+                                        text = "Light Phone Dashboard",
                                         variant = LightTextVariant.Subheading,
                                     )
-                                    LightText(
-                                        text = if (wifiServerUrl != null) {
-                                            "Open $wifiServerUrl in a browser on the same Wi-Fi to export or restore all notes, bookmarks, highlights, progress & dictionaries."
+                                    val syncedLine = buildString {
+                                        append(backupStatus.countsSummary())
+                                        if (backupStatus.hasPendingImport) {
+                                            append(" · Import ready")
                                         } else {
-                                            "Export a portable .zip backup or upload/restore notes & settings when switching to another Gospel Library build. Also works via USB Dashboard."
-                                        },
+                                            backupStatus.lastSyncedEpochMs?.let { ts ->
+                                                val fmt = SimpleDateFormat("MMM d, h:mm a", Locale.US)
+                                                append(" · Synced ${fmt.format(Date(ts))}")
+                                            }
+                                        }
+                                    }
+                                    LightText(
+                                        text = syncedLine,
                                         variant = LightTextVariant.Detail,
-                                        lighten = wifiServerUrl == null,
                                         modifier = Modifier.padding(top = 3.dp),
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 SettingsActionPill(
-                                    label = if (wifiServerUrl != null) "Stop" else "Wi-Fi",
-                                    highlighted = wifiServerUrl != null,
-                                    onClick = { viewModel.toggleWifiBackupServer() },
+                                    label = when {
+                                        backupSyncing -> "Syncing…"
+                                        backupStatus.hasPendingImport -> "Import"
+                                        else -> "Sync Now"
+                                    },
+                                    highlighted = backupStatus.hasPendingImport,
+                                    onClick = { viewModel.syncDashboardBackupNow() },
                                 )
                             }
-                            wifiServerError?.let { err ->
+                            LightText(
+                                text = "Open Light Phone Dashboard (Tool Manager → Gospel Library) to export a full .zip backup, browse notes, or drop a backup into Restore / Import. Also included in LightOS Cloud Backups.",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                            backupStatusMessage?.let { msg ->
                                 LightText(
-                                    text = err,
+                                    text = "• $msg",
                                     variant = LightTextVariant.Detail,
                                     modifier = Modifier.padding(top = 6.dp),
                                 )
-                            }
-                            if (wifiEvents.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                wifiEvents.take(3).forEach { ev ->
-                                    LightText(
-                                        text = "• $ev",
-                                        variant = LightTextVariant.Detail,
-                                        lighten = true,
-                                    )
-                                }
                             }
                         }
 
