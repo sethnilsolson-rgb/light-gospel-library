@@ -938,6 +938,31 @@ class GospelRepository(
         syncStudyMirrorAsync()
     }
 
+    suspend fun deleteBookmarkById(id: Long): Boolean = withContext(Dispatchers.IO) {
+        val target = database.bookmarkDao().getAllBookmarksSync().firstOrNull { it.id == id }
+            ?: return@withContext false
+        database.bookmarkDao().deleteBookmark(target)
+        syncStudyMirrorAsync()
+        true
+    }
+
+    suspend fun toggleHighlight(contentId: String, verseNumber: Int): Boolean = withContext(Dispatchers.IO) {
+        val existing = database.highlightDao().getAllHighlightsSync()
+            .any { it.contentId == contentId && it.verseNumber == verseNumber }
+        if (existing) {
+            database.highlightDao().removeHighlight(contentId, verseNumber)
+        } else {
+            database.highlightDao().insertHighlight(
+                HighlightEntity(
+                    contentId = contentId,
+                    verseNumber = verseNumber,
+                )
+            )
+        }
+        syncStudyMirrorAsync()
+        !existing
+    }
+
     fun getNotesForContent(contentId: String): Flow<List<NoteEntity>> =
         database.noteDao().getNotesForContent(contentId)
 

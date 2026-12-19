@@ -830,13 +830,54 @@ class SettingsScreen(
                             )
                         }
 
-                        // LIGHT PHONE DASHBOARD & CLOUD BACKUP
+                        // DESKTOP STUDY STUDIO & BACKUP
                         LightText(
-                            text = "BACKUP & RESTORE",
+                            text = "DESKTOP & BACKUP",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(top = 6.dp, bottom = 8.dp)
                         )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = rightPad, bottom = 10.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = LightThemeTokens.colors.content.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act ->
+                                        DesktopStudioScreen(act)
+                                    })
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                LightText(
+                                    text = "Desktop Study Studio",
+                                    variant = LightTextVariant.Subheading,
+                                )
+                                LightText(
+                                    text = "Open a full computer study workspace over local Wi-Fi — read side-by-side (KJV & JST), highlight words, and type notes synced live to your phone.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SettingsActionPill(
+                                label = "Open",
+                                highlighted = true,
+                                onClick = {
+                                    navigateTo(screenFactory = { act ->
+                                        DesktopStudioScreen(act)
+                                    })
+                                },
+                            )
+                        }
 
                         Column(
                             modifier = Modifier
