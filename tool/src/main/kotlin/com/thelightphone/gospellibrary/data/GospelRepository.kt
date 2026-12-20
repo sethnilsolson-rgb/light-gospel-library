@@ -156,6 +156,7 @@ class GospelRepository(
     internal fun filesDirOrNull(): File? = appFilesDir
 
     init {
+        refreshDownloadedBibleTranslations()
         ioScope.launch {
             Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
             GeneralConferenceData.ensureBundledLoaded(assetStreamProvider)
@@ -173,6 +174,7 @@ class GospelRepository(
     internal fun attachFilesDir(dir: File?) {
         if (dir != null && appFilesDir == null) {
             appFilesDir = dir
+            refreshDownloadedBibleTranslations()
             ioScope.launch {
                 Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
                 ComeFollowMeData.ensureLoaded(assetStreamProvider, dir)
@@ -970,12 +972,24 @@ class GospelRepository(
         database.bookmarkDao().getAllBookmarksSync()
     }
 
+    suspend fun getBookmarksForContentSync(contentId: String): List<BookmarkEntity> = withContext(Dispatchers.IO) {
+        database.bookmarkDao().getBookmarksForContentSync(contentId)
+    }
+
     suspend fun getAllNotesSync(): List<NoteEntity> = withContext(Dispatchers.IO) {
         database.noteDao().getAllNotesSync()
     }
 
+    suspend fun getNotesForContentSync(contentId: String): List<NoteEntity> = withContext(Dispatchers.IO) {
+        database.noteDao().getNotesForContentSync(contentId)
+    }
+
     suspend fun getAllHighlightsSync(): List<HighlightEntity> = withContext(Dispatchers.IO) {
         database.highlightDao().getAllHighlightsSync()
+    }
+
+    suspend fun getHighlightedVerseNumbersSync(contentId: String): Set<Int> = withContext(Dispatchers.IO) {
+        database.highlightDao().getHighlightedVerseNumbersSync(contentId).toSet()
     }
 
     suspend fun getLastReadSync(): LastReadEntity? = withContext(Dispatchers.IO) {
@@ -1575,39 +1589,43 @@ class GospelRepository(
         bibleTranslation: BibleTranslation = _activeBibleTranslation.value,
     ): ContentChapter? =
         withContext(Dispatchers.IO) {
-            val baseEnglish = getEnglishContent(contentId) ?: return@withContext null
-            if (langCode == GospelLanguage.ENG.code) {
-                if (bibleTranslation != BibleTranslation.KJV &&
-                    BibleTranslationService.isBibleContentId(contentId)
-                ) {
-                    val parts = contentId.split("/")
-                    if (parts.size == 4) {
-                        val volumeId = parts[1]
-                        val bookId = parts[2]
-                        val chapterNum = parts[3].toIntOrNull() ?: 1
-                        val altVerses = BibleTranslationService.loadChapterVerses(
-                            filesDir = appFilesDir,
-                            translation = bibleTranslation,
-                            volumeId = volumeId,
-                            bookId = bookId,
-                            chapterNum = chapterNum,
-                            assetStreamProvider = assetStreamProvider,
-                        )
-                        if (!altVerses.isNullOrEmpty()) {
-                            val baseSub = baseEnglish.subtitle?.takeIf { it.isNotBlank() }
-                            val sub = if (baseSub != null) {
-                                "${bibleTranslation.shortBadge} • $baseSub"
-                            } else {
-                                bibleTranslation.shortBadge
-                            }
-                            return@withContext baseEnglish.copy(
-                                verses = altVerses,
-                                subtitle = sub,
-                                langCode = GospelLanguage.ENG.code,
-                            )
+            // Fast path: non-KJV English Bible translations (ESV, JST, NRSV, etc.) load directly
+            // without decompressing the KJV Old/New Testament asset first.
+            if (langCode == GospelLanguage.ENG.code &&
+                bibleTranslation != BibleTranslation.KJV &&
+                BibleTranslationService.isBibleContentId(contentId)
+            ) {
+                val parts = contentId.split("/")
+                if (parts.size == 4) {
+                    val volumeId = parts[1]
+                    val bookId = parts[2]
+                    val chapterNum = parts[3].toIntOrNull() ?: 1
+                    val altVerses = BibleTranslationService.loadChapterVerses(
+                        filesDir = appFilesDir,
+                        translation = bibleTranslation,
+                        volumeId = volumeId,
+                        bookId = bookId,
+                        chapterNum = chapterNum,
+                        assetStreamProvider = assetStreamProvider,
+                    )
+                    if (!altVerses.isNullOrEmpty()) {
+                        val chapter = StandardWorksData.getChapter(volumeId, bookId, chapterNum, altVerses)
+                        val baseSub = chapter.subtitle?.takeIf { it.isNotBlank() }
+                        val sub = if (baseSub != null) {
+                            "${bibleTranslation.shortBadge} • $baseSub"
+                        } else {
+                            bibleTranslation.shortBadge
                         }
+                        return@withContext chapter.copy(
+                            subtitle = sub,
+                            langCode = GospelLanguage.ENG.code,
+                        )
                     }
                 }
+            }
+
+            val baseEnglish = getEnglishContent(contentId) ?: return@withContext null
+            if (langCode == GospelLanguage.ENG.code) {
                 return@withContext baseEnglish.copy(langCode = GospelLanguage.ENG.code)
             }
 

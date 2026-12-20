@@ -1,13 +1,18 @@
 package com.thelightphone.gospellibrary
 
+import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.StudioFontFace
 import com.thelightphone.gospellibrary.data.WifiGospelStudioServer
+import com.thelightphone.gospellibrary.model.BibleTranslation
+import java.io.BufferedInputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -44,15 +49,22 @@ class WifiGospelStudioServerTest {
             val conn = (URL("http://127.0.0.1:${server.boundPort}/").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5_000
                 readTimeout = 5_000
+                setRequestProperty("Accept-Encoding", "gzip")
             }
             assertEquals(200, conn.responseCode)
-            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertEquals("gzip", conn.contentEncoding, "Studio HTML should be gzip-compressed when client accepts gzip")
+            val html = GZIPInputStream(conn.inputStream).bufferedReader(Charsets.UTF_8).readText()
             assertTrue(html.contains("Gospel Library"))
             assertTrue(html.contains("data-theme=\"dark\""), "Studio must start in dark mode")
             assertTrue(html.contains("/api/fonts.css"), "Studio must load Light Phone system font CSS")
             assertTrue(html.contains("LightAkkurat"), "Studio must use LightAkkurat font family")
             assertTrue(html.contains("preserveScroll"), "Studio must preserve scroll position on edits")
             assertFalse(html.contains("popHighlight"), "Highlight option must be removed from Studio")
+            assertTrue(html.contains("popDefine"), "Studio must include Define option in selection bar")
+            assertTrue(html.contains("/api/define"), "Studio must wire /api/define endpoint")
+            assertTrue(html.contains("/api/dict/override"), "Studio must wire dictionary favorite pinning endpoint")
+            assertTrue(html.contains("mainTrPills"), "Studio must show inline Bible translation switcher pills")
+            assertTrue(html.contains("chapterCache"), "Studio must cache chapters client-side for fast navigation")
             assertTrue(html.contains("/api/overview"))
             assertTrue(html.contains("/api/chapter"))
             assertTrue(html.contains("/api/notes"))
@@ -81,6 +93,71 @@ class WifiGospelStudioServerTest {
         } finally {
             server.stop()
             assertFalse(server.isRunning)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun serverSupportsHttp11KeepAliveAcrossMultipleRequestsOnSingleSocket() {
+        val tempDir: File = Files.createTempDirectory("gospel-studio-keepalive-test").toFile()
+        val server = WifiGospelStudioServer(repository = null, filesDir = tempDir)
+        try {
+            val result = server.start(preferredPorts = listOf(0))
+            assertTrue(result.isSuccess)
+            Socket("127.0.0.1", server.boundPort).use { socket ->
+                socket.soTimeout = 5_000
+                val out = socket.getOutputStream()
+                val input = BufferedInputStream(socket.getInputStream())
+
+                fun sendAndRead(req: String): Pair<String, String> {
+                    out.write(req.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    val headerBuf = StringBuilder()
+                    while (!headerBuf.endsWith("\r\n\r\n")) {
+                        val b = input.read()
+                        assertTrue(b >= 0, "Unexpected EOF reading headers")
+                        headerBuf.append(b.toChar())
+                    }
+                    val headers = headerBuf.toString()
+                    val contentLength = Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE)
+                        .find(headers)?.groupValues?.get(1)?.toInt() ?: 0
+                    val bodyBytes = ByteArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val n = input.read(bodyBytes, read, contentLength - read)
+                        assertTrue(n > 0, "Unexpected EOF reading body")
+                        read += n
+                    }
+                    return headers to String(bodyBytes, Charsets.UTF_8)
+                }
+
+                val (h1, b1) = sendAndRead("GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+                assertTrue(h1.startsWith("HTTP/1.1 200 OK"), "First response should be 200 OK: $h1")
+                assertTrue(h1.contains("Connection: keep-alive", ignoreCase = true), "First response should keep connection alive")
+                assertTrue(b1.contains("\"ok\":true"))
+
+                val (h2, b2) = sendAndRead("GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                assertTrue(h2.startsWith("HTTP/1.1 200 OK"), "Second response on same socket should be 200 OK: $h2")
+                assertTrue(h2.contains("Connection: close", ignoreCase = true), "Second response should honor Connection: close")
+                assertTrue(b2.contains("\"ok\":true"))
+            }
+        } finally {
+            server.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun downloadedBibleTranslationsIncludesInstalledEsvAlongsideKjvAndJst() {
+        val tempDir: File = Files.createTempDirectory("gospel-bible-tr-test").toFile()
+        try {
+            val esvDir = File(tempDir, "bible_translations/esv").apply { mkdirs() }
+            File(esvDir, "ready.ok").writeText("ok")
+            val downloaded = BibleTranslationService.getDownloadedTranslations(tempDir)
+            assertTrue(BibleTranslation.KJV in downloaded, "KJV should always be bundled")
+            assertTrue(BibleTranslation.JST in downloaded, "JST should always be bundled")
+            assertTrue(BibleTranslation.ESV in downloaded, "Downloaded ESV pack must be detected immediately")
+        } finally {
             tempDir.deleteRecursively()
         }
     }

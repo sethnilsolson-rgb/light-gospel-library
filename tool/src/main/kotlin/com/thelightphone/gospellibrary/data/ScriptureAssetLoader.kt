@@ -2,11 +2,19 @@ package com.thelightphone.gospellibrary.data
 
 import android.util.JsonReader
 import com.thelightphone.gospellibrary.model.ContentVerse
+import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.util.zip.GZIPInputStream
 
 object ScriptureAssetLoader {
+
+    private const val MAX_CACHED_CHAPTERS = 96
+    private val cacheLock = Any()
+    private val chapterCache = object : LinkedHashMap<String, List<ContentVerse>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<ContentVerse>>?): Boolean =
+            size > MAX_CACHED_CHAPTERS
+    }
 
     fun loadVerses(
         assetStreamProvider: ((String) -> InputStream?)?,
@@ -15,6 +23,11 @@ object ScriptureAssetLoader {
         chapterNum: Int,
     ): List<ContentVerse> {
         if (assetStreamProvider == null) return emptyList()
+
+        val cacheKey = "$volumeId|$bookShortTitle|$chapterNum"
+        synchronized(cacheLock) {
+            chapterCache[cacheKey]?.let { return it }
+        }
 
         val assetPath = when (volumeId) {
             "bofm" -> "scriptures/book-of-mormon.json"
@@ -31,8 +44,13 @@ object ScriptureAssetLoader {
             null
         } ?: return emptyList()
 
-        return try {
-            val stream = if (assetPath.endsWith(".bin")) GZIPInputStream(rawStream) else rawStream
+        val loaded = try {
+            val buffered = BufferedInputStream(rawStream, 32 * 1024)
+            val stream = if (assetPath.endsWith(".bin")) {
+                BufferedInputStream(GZIPInputStream(buffered, 32 * 1024), 32 * 1024)
+            } else {
+                buffered
+            }
             stream.use { inputStream ->
                 JsonReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
                     if (volumeId == "dc") {
@@ -45,6 +63,13 @@ object ScriptureAssetLoader {
         } catch (_: Exception) {
             emptyList()
         }
+
+        if (loaded.isNotEmpty()) {
+            synchronized(cacheLock) {
+                chapterCache[cacheKey] = loaded
+            }
+        }
+        return loaded
     }
 
     private fun readBookChapter(
@@ -53,19 +78,15 @@ object ScriptureAssetLoader {
         chapterTarget: Int,
     ): List<ContentVerse> {
         reader.beginObject()
-        var foundVerses: List<ContentVerse>? = null
         while (reader.hasNext()) {
             val name = reader.nextName()
             if (name == "books") {
                 reader.beginArray()
                 while (reader.hasNext()) {
-                    if (foundVerses != null) {
-                        reader.skipValue()
-                    } else {
-                        val verses = readBookObject(reader, bookTarget, chapterTarget)
-                        if (verses != null) {
-                            foundVerses = verses
-                        }
+                    val verses = readBookObject(reader, bookTarget, chapterTarget)
+                    if (verses != null) {
+                        // Early exit immediately without scanning the remainder of the volume file
+                        return verses
                     }
                 }
                 reader.endArray()
@@ -74,7 +95,7 @@ object ScriptureAssetLoader {
             }
         }
         reader.endObject()
-        return foundVerses ?: emptyList()
+        return emptyList()
     }
 
     private fun readBookObject(
@@ -97,6 +118,7 @@ object ScriptureAssetLoader {
                 "chapters" -> {
                     if (isTargetBook) {
                         matchedVerses = readChaptersArray(reader, chapterTarget)
+                        if (matchedVerses != null) return matchedVerses
                     } else {
                         reader.skipValue()
                     }
@@ -126,39 +148,30 @@ object ScriptureAssetLoader {
         chapterTarget: Int,
     ): List<ContentVerse>? {
         reader.beginArray()
-        var result: List<ContentVerse>? = null
         while (reader.hasNext()) {
-            if (result != null) {
-                reader.skipValue()
-            } else {
-                reader.beginObject()
-                var isTargetChapter = false
-                var verses: List<ContentVerse>? = null
-                while (reader.hasNext()) {
-                    when (reader.nextName()) {
-                        "chapter" -> {
-                            if (reader.nextInt() == chapterTarget) {
-                                isTargetChapter = true
-                            }
+            reader.beginObject()
+            var isTargetChapter = false
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "chapter" -> {
+                        if (reader.nextInt() == chapterTarget) {
+                            isTargetChapter = true
                         }
-                        "verses" -> {
-                            if (isTargetChapter) {
-                                verses = readVersesArray(reader)
-                            } else {
-                                reader.skipValue()
-                            }
-                        }
-                        else -> reader.skipValue()
                     }
-                }
-                reader.endObject()
-                if (verses != null) {
-                    result = verses
+                    "verses" -> {
+                        if (isTargetChapter) {
+                            return readVersesArray(reader)
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    else -> reader.skipValue()
                 }
             }
+            reader.endObject()
         }
         reader.endArray()
-        return result
+        return null
     }
 
     private fun readVersesArray(reader: JsonReader): List<ContentVerse> {
@@ -186,39 +199,30 @@ object ScriptureAssetLoader {
 
     private fun readDcSection(reader: JsonReader, sectionTarget: Int): List<ContentVerse> {
         reader.beginObject()
-        var foundVerses: List<ContentVerse>? = null
         while (reader.hasNext()) {
             if (reader.nextName() == "sections") {
                 reader.beginArray()
                 while (reader.hasNext()) {
-                    if (foundVerses != null) {
-                        reader.skipValue()
-                    } else {
-                        reader.beginObject()
-                        var isTarget = false
-                        var verses: List<ContentVerse>? = null
-                        while (reader.hasNext()) {
-                            when (reader.nextName()) {
-                                "section" -> {
-                                    if (reader.nextInt() == sectionTarget) {
-                                        isTarget = true
-                                    }
+                    reader.beginObject()
+                    var isTarget = false
+                    while (reader.hasNext()) {
+                        when (reader.nextName()) {
+                            "section" -> {
+                                if (reader.nextInt() == sectionTarget) {
+                                    isTarget = true
                                 }
-                                "verses" -> {
-                                    if (isTarget) {
-                                        verses = readVersesArray(reader)
-                                    } else {
-                                        reader.skipValue()
-                                    }
-                                }
-                                else -> reader.skipValue()
                             }
-                        }
-                        reader.endObject()
-                        if (verses != null) {
-                            foundVerses = verses
+                            "verses" -> {
+                                if (isTarget) {
+                                    return readVersesArray(reader)
+                                } else {
+                                    reader.skipValue()
+                                }
+                            }
+                            else -> reader.skipValue()
                         }
                     }
+                    reader.endObject()
                 }
                 reader.endArray()
             } else {
@@ -226,6 +230,6 @@ object ScriptureAssetLoader {
             }
         }
         reader.endObject()
-        return foundVerses ?: emptyList()
+        return emptyList()
     }
 }

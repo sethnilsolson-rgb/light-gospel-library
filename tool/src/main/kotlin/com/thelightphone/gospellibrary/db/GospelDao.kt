@@ -18,6 +18,9 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks WHERE contentId = :contentId ORDER BY createdAt DESC")
     fun getBookmarksForContent(contentId: String): Flow<List<BookmarkEntity>>
 
+    @Query("SELECT * FROM bookmarks WHERE contentId = :contentId ORDER BY createdAt DESC")
+    suspend fun getBookmarksForContentSync(contentId: String): List<BookmarkEntity>
+
     @Query("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE contentId = :contentId AND verseNumber IS NULL)")
     fun isChapterBookmarked(contentId: String): Flow<Boolean>
 
@@ -47,6 +50,9 @@ interface HighlightDao {
 
     @Query("SELECT verseNumber FROM highlights WHERE contentId = :contentId")
     fun getHighlightedVerseNumbers(contentId: String): Flow<List<Int>>
+
+    @Query("SELECT verseNumber FROM highlights WHERE contentId = :contentId")
+    suspend fun getHighlightedVerseNumbersSync(contentId: String): List<Int>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHighlight(highlight: HighlightEntity): Long
@@ -184,6 +190,9 @@ interface NoteDao {
 
     @Query("SELECT * FROM notes WHERE contentId = :contentId ORDER BY updatedAt DESC")
     fun getNotesForContent(contentId: String): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes WHERE contentId = :contentId ORDER BY updatedAt DESC")
+    suspend fun getNotesForContentSync(contentId: String): List<NoteEntity>
 
     @Query("SELECT COUNT(*) FROM notes")
     fun getNoteCount(): Flow<Int>

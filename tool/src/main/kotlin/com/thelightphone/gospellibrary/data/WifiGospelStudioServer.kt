@@ -6,6 +6,8 @@ import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.model.BibleTranslation
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentType
+import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
+import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HymnBook
 import com.thelightphone.gospellibrary.model.WordNoteUtils
@@ -32,6 +34,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPOutputStream
 
 @Serializable
 private data class StudioVolumeDto(
@@ -207,6 +210,53 @@ private data class ToggleHighlightRequest(
     val verseNumber: Int,
 )
 
+@Serializable
+private data class ToggleBookmarkResponse(
+    val ok: Boolean,
+    val bookmarked: Boolean,
+    val bookmark: StudioBookmarkDto? = null,
+    val removedId: Long? = null,
+)
+
+@Serializable
+private data class StudioDictHitDto(
+    val dictId: String,
+    val shortLabel: String,
+    val sourceLabel: String,
+    val headword: String,
+    val reading: String = "",
+    val definition: String,
+)
+
+@Serializable
+private data class StudioDictScopeDto(
+    val volumeScopeKey: String,
+    val volumeLabel: String,
+    val bookScopeKey: String? = null,
+    val bookLabel: String? = null,
+)
+
+@Serializable
+private data class StudioDefineDto(
+    val found: Boolean,
+    val query: String,
+    val headword: String = "",
+    val reading: String = "",
+    val definition: String = "",
+    val sourceLabel: String = "",
+    val hits: List<StudioDictHitDto> = emptyList(),
+    val scope: StudioDictScopeDto,
+    val dictOverrides: Map<String, String> = emptyMap(),
+    val globalDictId: String = EnglishDictionaryPack.WEBSTER_1828.id,
+    val installedDicts: List<String> = emptyList(),
+)
+
+@Serializable
+private data class SetDictOverrideRequest(
+    val scopeKey: String,
+    val dictId: String? = null,
+)
+
 data class StudioFontFace(
     val index: Int,
     val file: File,
@@ -340,111 +390,153 @@ class WifiGospelStudioServer(
 
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 90_000
+            runCatching { client.tcpNoDelay = true }
+            client.soTimeout = 25_000
             val input = BufferedInputStream(client.getInputStream(), 32 * 1024)
             val output = client.getOutputStream()
 
-            val requestLine = readAsciiLine(input) ?: return
-            touchActivity()
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0].uppercase(Locale.US)
-            val rawTarget = parts[1]
-            val path = rawTarget.substringBefore('?')
-            val query = rawTarget.substringAfter('?', "")
+            var handled = 0
+            while (handled < 100) {
+                val requestLine = try {
+                    readAsciiLine(input)
+                } catch (_: Throwable) {
+                    null
+                } ?: break
+                if (requestLine.isBlank()) continue
+                handled++
+                touchActivity()
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) break
+                val method = parts[0].uppercase(Locale.US)
+                val rawTarget = parts[1]
+                val httpVersion = parts.getOrNull(2)?.uppercase(Locale.US) ?: "HTTP/1.1"
+                val path = rawTarget.substringBefore('?')
+                val query = rawTarget.substringAfter('?', "")
 
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    headers[line.substring(0, colon).trim().lowercase(Locale.US)] =
-                        line.substring(colon + 1).trim()
-                }
-            }
-            val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
-
-            if (method == "GET" && (path == "/" || path == "/index.html")) {
-                sendResponse(output, 200, "text/html; charset=utf-8", STUDIO_HTML.toByteArray(Charsets.UTF_8))
-                return
-            }
-            if ((method == "GET" || method == "POST") && path == "/api/ping") {
-                sendJson(output, 200, """{"ok":true}""")
-                return
-            }
-            if (method == "GET" && path == "/api/fonts.css") {
-                handleFontsCss(output)
-                return
-            }
-            if (method == "GET" && path == "/api/font") {
-                handleFontFile(output, query)
-                return
-            }
-            val repo = repository
-            if (repo == null && path.startsWith("/api/")) {
-                sendJson(output, 500, """{"ok":false,"error":"Studio repository unavailable"}""")
-                return
-            }
-
-            when {
-                method == "GET" && path == "/api/overview" -> {
-                    handleOverview(repo!!, output)
-                }
-                method == "GET" && path == "/api/chapter" -> {
-                    handleGetChapter(repo!!, output, query)
-                }
-                method == "GET" && path == "/api/search" -> {
-                    handleSearch(repo!!, output, query)
-                }
-                method == "GET" && path == "/api/notes" -> {
-                    val notes = repo!!.getAllNotesSync().map { it.toDto() }
-                    sendJson(output, 200, json.encodeToString(notes))
-                }
-                method == "POST" && path == "/api/notes" -> {
-                    handleSaveNote(repo!!, input, output, contentLength)
-                }
-                method == "POST" && path == "/api/notes/delete" -> {
-                    val id = parseQueryParam(query, "id")?.toLongOrNull()
-                    if (id == null) {
-                        sendJson(output, 400, """{"ok":false,"error":"Missing note id"}""")
-                    } else {
-                        repo!!.deleteNoteById(id)
-                        onActivity("Deleted study note #$id")
-                        sendJson(output, 200, """{"ok":true}""")
+                val headers = mutableMapOf<String, String>()
+                while (true) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        headers[line.substring(0, colon).trim().lowercase(Locale.US)] =
+                            line.substring(colon + 1).trim()
                     }
                 }
-                method == "GET" && path == "/api/bookmarks" -> {
-                    val bms = repo!!.getAllBookmarksSync().map { it.toDto() }
-                    sendJson(output, 200, json.encodeToString(bms))
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
+                val acceptGzip = headers["accept-encoding"]?.contains("gzip", ignoreCase = true) == true
+                val connHeader = headers["connection"]?.lowercase(Locale.US)
+                val keepAlive = when {
+                    connHeader == "close" -> false
+                    httpVersion == "HTTP/1.0" -> connHeader == "keep-alive"
+                    else -> true
                 }
-                method == "POST" && path == "/api/bookmark/toggle" -> {
-                    handleToggleBookmark(repo!!, input, output, contentLength)
+
+                if (method == "GET" && (path == "/" || path == "/index.html")) {
+                    sendStudioHtml(output, acceptGzip, keepAlive)
+                    if (!keepAlive) break
+                    continue
                 }
-                method == "POST" && path == "/api/bookmark/delete" -> {
-                    val id = parseQueryParam(query, "id")?.toLongOrNull()
-                    if (id == null) {
-                        sendJson(output, 400, """{"ok":false,"error":"Missing bookmark id"}""")
-                    } else {
-                        repo!!.deleteBookmarkById(id)
-                        onActivity("Removed bookmark")
-                        sendJson(output, 200, """{"ok":true}""")
+                if ((method == "GET" || method == "POST") && path == "/api/ping") {
+                    if (contentLength > 0L) drainBody(input, contentLength)
+                    sendJson(output, 200, """{"ok":true}""", acceptGzip = false, keepAlive = keepAlive)
+                    if (!keepAlive) break
+                    continue
+                }
+                if (method == "GET" && path == "/api/fonts.css") {
+                    handleFontsCss(output, acceptGzip, keepAlive)
+                    if (!keepAlive) break
+                    continue
+                }
+                if (method == "GET" && path == "/api/font") {
+                    handleFontFile(output, query, keepAlive)
+                    if (!keepAlive) break
+                    continue
+                }
+                val repo = repository
+                if (repo == null && path.startsWith("/api/")) {
+                    if (contentLength > 0L) drainBody(input, contentLength)
+                    sendJson(output, 500, """{"ok":false,"error":"Studio repository unavailable"}""", acceptGzip, keepAlive)
+                    if (!keepAlive) break
+                    continue
+                }
+
+                when {
+                    method == "GET" && path == "/api/overview" -> {
+                        handleOverview(repo!!, output, acceptGzip, keepAlive)
+                    }
+                    method == "GET" && path == "/api/chapter" -> {
+                        handleGetChapter(repo!!, output, query, acceptGzip, keepAlive)
+                    }
+                    method == "GET" && path == "/api/define" -> {
+                        handleDefine(repo!!, output, query, acceptGzip, keepAlive)
+                    }
+                    method == "POST" && path == "/api/dict/override" -> {
+                        handleSetDictOverride(repo!!, input, output, contentLength, acceptGzip, keepAlive)
+                    }
+                    method == "GET" && path == "/api/search" -> {
+                        handleSearch(repo!!, output, query, acceptGzip, keepAlive)
+                    }
+                    method == "GET" && path == "/api/notes" -> {
+                        val notes = repo!!.getAllNotesSync().map { it.toDto() }
+                        sendJson(output, 200, json.encodeToString(notes), acceptGzip, keepAlive)
+                    }
+                    method == "POST" && path == "/api/notes" -> {
+                        handleSaveNote(repo!!, input, output, contentLength, acceptGzip, keepAlive)
+                    }
+                    method == "POST" && path == "/api/notes/delete" -> {
+                        if (contentLength > 0L) drainBody(input, contentLength)
+                        val id = parseQueryParam(query, "id")?.toLongOrNull()
+                        if (id == null) {
+                            sendJson(output, 400, """{"ok":false,"error":"Missing note id"}""", acceptGzip, keepAlive)
+                        } else {
+                            repo!!.deleteNoteById(id)
+                            onActivity("Deleted study note #$id")
+                            sendJson(output, 200, """{"ok":true}""", acceptGzip, keepAlive)
+                        }
+                    }
+                    method == "GET" && path == "/api/bookmarks" -> {
+                        val bms = repo!!.getAllBookmarksSync().map { it.toDto() }
+                        sendJson(output, 200, json.encodeToString(bms), acceptGzip, keepAlive)
+                    }
+                    method == "POST" && path == "/api/bookmark/toggle" -> {
+                        handleToggleBookmark(repo!!, input, output, contentLength, acceptGzip, keepAlive)
+                    }
+                    method == "POST" && path == "/api/bookmark/delete" -> {
+                        if (contentLength > 0L) drainBody(input, contentLength)
+                        val id = parseQueryParam(query, "id")?.toLongOrNull()
+                        if (id == null) {
+                            sendJson(output, 400, """{"ok":false,"error":"Missing bookmark id"}""", acceptGzip, keepAlive)
+                        } else {
+                            repo!!.deleteBookmarkById(id)
+                            onActivity("Removed bookmark")
+                            sendJson(output, 200, """{"ok":true}""", acceptGzip, keepAlive)
+                        }
+                    }
+                    method == "POST" && path == "/api/highlight/toggle" -> {
+                        handleToggleHighlight(repo!!, input, output, contentLength, acceptGzip, keepAlive)
+                    }
+                    method == "GET" && path == "/api/backup/export" -> {
+                        handleExportBackup(repo!!, output)
+                        break // attachment download closes cleanly
+                    }
+                    else -> {
+                        if (contentLength > 0L) drainBody(input, contentLength)
+                        sendResponse(output, 404, "text/plain; charset=utf-8", "Not found".toByteArray(Charsets.UTF_8), keepAlive = keepAlive)
                     }
                 }
-                method == "POST" && path == "/api/highlight/toggle" -> {
-                    handleToggleHighlight(repo!!, input, output, contentLength)
-                }
-                method == "GET" && path == "/api/backup/export" -> {
-                    handleExportBackup(repo!!, output)
-                }
-                else -> {
-                    sendResponse(output, 404, "text/plain; charset=utf-8", "Not found".toByteArray(Charsets.UTF_8))
-                }
+                if (!keepAlive) break
             }
         }
     }
 
-    private suspend fun handleOverview(repository: GospelRepository, output: OutputStream) {
+    private suspend fun handleOverview(
+        repository: GospelRepository,
+        output: OutputStream,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
+        repository.refreshDownloadedBibleTranslations()
         repository.ensureConferenceAssetLoaded()
         repository.ensureHymnsLoaded()
         repository.ensureHandbookLoaded()
@@ -514,9 +606,15 @@ class WifiGospelStudioServer(
             )
         }
 
-        val translations = repository.downloadedBibleTranslations.value.map { t ->
-            StudioTranslationDto(id = t.id, badge = t.shortBadge, name = t.displayName)
-        }
+        // Always inspect disk directly so freshly downloaded translations (ESV, NRSV, NLT, etc.)
+        // are guaranteed to appear even if repository init is still running.
+        val downloadedSet = (
+            BibleTranslationService.getDownloadedTranslations(filesDir) +
+                repository.downloadedBibleTranslations.value
+            ).toSet()
+        val translations = BibleTranslation.entries
+            .filter { it in downloadedSet }
+            .map { t -> StudioTranslationDto(id = t.id, badge = t.shortBadge, name = t.displayName) }
 
         val lastRead = repository.getLastReadSync()
         val notes = repository.getAllNotesSync()
@@ -542,10 +640,16 @@ class WifiGospelStudioServer(
             bookmarkCount = bookmarks.size,
             highlightCount = highlights.size,
         )
-        sendJson(output, 200, json.encodeToString(dto))
+        sendJson(output, 200, json.encodeToString(dto), acceptGzip, keepAlive)
     }
 
-    private suspend fun handleGetChapter(repository: GospelRepository, output: OutputStream, query: String) {
+    private suspend fun handleGetChapter(
+        repository: GospelRepository,
+        output: OutputStream,
+        query: String,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
         val rawId = parseQueryParam(query, "id").orEmpty().ifBlank { "scripture/bofm/1-ne/1" }
         val trId = parseQueryParam(query, "translation")
         val translation = if (!trId.isNullOrBlank()) {
@@ -559,19 +663,13 @@ class WifiGospelStudioServer(
             langCode = GospelLanguage.ENG.code,
             bibleTranslation = translation,
         ) ?: run {
-            sendJson(output, 404, """{"ok":false,"error":"Chapter not found"}""")
+            sendJson(output, 404, """{"ok":false,"error":"Chapter not found"}""", acceptGzip, keepAlive)
             return
         }
 
-        val allHighlights = repository.getAllHighlightsSync()
-            .filter { it.contentId == chapter.id }
-            .map { it.verseNumber }
-            .toSet()
-        val allBookmarks = repository.getAllBookmarksSync()
-        val isBookmarked = allBookmarks.any { it.contentId == chapter.id }
-        val chapterNotes = repository.getAllNotesSync()
-            .filter { it.contentId == chapter.id }
-            .map { it.toDto() }
+        val highlightedVerses = repository.getHighlightedVerseNumbersSync(chapter.id)
+        val isBookmarked = repository.getBookmarksForContentSync(chapter.id).isNotEmpty()
+        val chapterNotes = repository.getNotesForContentSync(chapter.id).map { it.toDto() }
 
         val breakVerses: Set<Int> = if (chapter.id.startsWith("scripture/bofm/")) {
             Bom1830ParagraphBreaks.getParagraphStartVerses(chapter.id).orEmpty()
@@ -585,7 +683,7 @@ class WifiGospelStudioServer(
                 number = v.number,
                 text = v.text,
                 isHeading = v.number == null && chapter.type == ContentType.SCRIPTURE && idx == 0,
-                highlighted = v.number != null && v.number in allHighlights,
+                highlighted = v.number != null && v.number in highlightedVerses,
                 paragraphBreakBefore = v.number != null && v.number in breakVerses,
             )
         }
@@ -606,15 +704,140 @@ class WifiGospelStudioServer(
             notes = chapterNotes,
         )
         onActivity("Opened ${chapter.title}")
-        sendJson(output, 200, json.encodeToString(dto))
+        sendJson(output, 200, json.encodeToString(dto), acceptGzip, keepAlive)
     }
 
-    private suspend fun handleSearch(repository: GospelRepository, output: OutputStream, query: String) {
+    private suspend fun handleDefine(
+        repository: GospelRepository,
+        output: OutputStream,
+        query: String,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
+        val contentId = parseQueryParam(query, "contentId").orEmpty()
+        val pidx = parseQueryParam(query, "pidx")?.toIntOrNull()
+        val offset = parseQueryParam(query, "offset")?.toIntOrNull() ?: 0
+        val rawWord = parseQueryParam(query, "word").orEmpty().trim()
+        val vnum = parseQueryParam(query, "vnum")?.toIntOrNull()
+        val trId = parseQueryParam(query, "translation")
+        val translation = if (!trId.isNullOrBlank()) {
+            BibleTranslation.fromId(trId)
+        } else {
+            repository.activeBibleTranslation.value
+        }
+
+        val chapter = if (contentId.isNotBlank()) {
+            repository.getContentInLanguage(contentId, GospelLanguage.ENG.code, translation)
+        } else {
+            null
+        }
+        val verseText = if (chapter != null && pidx != null) {
+            chapter.verses.getOrNull(pidx)?.text
+        } else {
+            null
+        }
+        val useVerseText = !verseText.isNullOrBlank() && offset in 0 until verseText.length
+        val lookupText = when {
+            useVerseText -> verseText
+            rawWord.isNotBlank() -> rawWord
+            else -> verseText.orEmpty()
+        }
+        val lookupOffset = if (useVerseText) {
+            offset.coerceIn(0, (lookupText.length - 1).coerceAtLeast(0))
+        } else {
+            0
+        }
+
+        val counts = repository.englishDictCounts.value.ifEmpty { repository.refreshEnglishDictCounts() }
+        val installedNames = EnglishDictionaryPack.entries
+            .filter { pack -> if (pack.isOnline) repository.onlineEnglishDictEnabled.value else (counts[pack.id] ?: 0) > 0 }
+            .map { it.displayName }
+
+        val bookName = chapter?.let { WordNoteUtils.deriveGospelBookAndChapter(it).first }
+        val scope = DictionaryScopeHelper.resolveScope(contentId, bookDisplayName = bookName)
+        val scopeDto = StudioDictScopeDto(
+            volumeScopeKey = scope.volumeScopeKey,
+            volumeLabel = scope.volumeLabel,
+            bookScopeKey = scope.bookScopeKey,
+            bookLabel = scope.bookLabel,
+        )
+
+        val result = if (lookupText.isNotBlank()) {
+            repository.lookupWordInLanguage(
+                text = lookupText,
+                charIndex = lookupOffset,
+                langCode = GospelLanguage.ENG.code,
+                contentId = contentId,
+                verseNumber = vnum,
+            )
+        } else {
+            null
+        }
+
+        val dto = StudioDefineDto(
+            found = result != null && !result.notFound,
+            query = result?.query?.ifBlank { rawWord } ?: rawWord,
+            headword = result?.headword.orEmpty().ifBlank { rawWord },
+            reading = result?.reading.orEmpty(),
+            definition = result?.definition.orEmpty(),
+            sourceLabel = result?.sourceLabel.orEmpty(),
+            hits = result?.hits.orEmpty().map { h ->
+                StudioDictHitDto(
+                    dictId = h.dictId,
+                    shortLabel = h.shortLabel,
+                    sourceLabel = h.sourceLabel,
+                    headword = h.headword,
+                    reading = h.reading,
+                    definition = h.definition,
+                )
+            },
+            scope = scopeDto,
+            dictOverrides = repository.dictOverrides.value,
+            globalDictId = repository.globalEnglishDict.value.id,
+            installedDicts = installedNames,
+        )
+        if (dto.headword.isNotBlank()) {
+            onActivity("Defined “${dto.headword}”")
+        }
+        sendJson(output, 200, json.encodeToString(dto), acceptGzip, keepAlive)
+    }
+
+    private fun handleSetDictOverride(
+        repository: GospelRepository,
+        input: BufferedInputStream,
+        output: OutputStream,
+        contentLength: Long,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
+        val body = readBodyUtf8(input, contentLength) ?: run {
+            sendJson(output, 400, """{"ok":false,"error":"Invalid body"}""", acceptGzip, keepAlive)
+            return
+        }
+        val req = runCatching { json.decodeFromString<SetDictOverrideRequest>(body) }.getOrNull() ?: run {
+            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""", acceptGzip, keepAlive)
+            return
+        }
+        if (req.scopeKey.isBlank()) {
+            sendJson(output, 400, """{"ok":false,"error":"scopeKey is required"}""", acceptGzip, keepAlive)
+            return
+        }
+        repository.setDictOverride(req.scopeKey, req.dictId)
+        sendJson(output, 200, json.encodeToString(repository.dictOverrides.value), acceptGzip, keepAlive)
+    }
+
+    private suspend fun handleSearch(
+        repository: GospelRepository,
+        output: OutputStream,
+        query: String,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
         val q = parseQueryParam(query, "q").orEmpty().trim()
         val scopeStr = parseQueryParam(query, "scope").orEmpty().uppercase(Locale.US)
         val scope = SearchScope.entries.firstOrNull { it.name == scopeStr } ?: SearchScope.ALL
         if (q.isBlank()) {
-            sendJson(output, 200, json.encodeToString(StudioSearchDto(q, emptyList(), emptyList())))
+            sendJson(output, 200, json.encodeToString(StudioSearchDto(q, emptyList(), emptyList())), acceptGzip, keepAlive)
             return
         }
         val response = repository.searchGospel(q, scope)
@@ -632,7 +855,7 @@ class WifiGospelStudioServer(
                 )
             },
         )
-        sendJson(output, 200, json.encodeToString(dto))
+        sendJson(output, 200, json.encodeToString(dto), acceptGzip, keepAlive)
     }
 
     private suspend fun handleSaveNote(
@@ -640,21 +863,24 @@ class WifiGospelStudioServer(
         input: BufferedInputStream,
         output: OutputStream,
         contentLength: Long,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
     ) {
         val body = readBodyUtf8(input, contentLength) ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid request body"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid request body"}""", acceptGzip, keepAlive)
             return
         }
         val req = runCatching { json.decodeFromString<SaveNoteRequest>(body) }.getOrNull() ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""", acceptGzip, keepAlive)
             return
         }
         if (req.contentId.isBlank()) {
-            sendJson(output, 400, """{"ok":false,"error":"contentId is required"}""")
+            sendJson(output, 400, """{"ok":false,"error":"contentId is required"}""", acceptGzip, keepAlive)
             return
         }
         val existing = req.id?.let { id ->
-            repository.getAllNotesSync().firstOrNull { it.id == id }
+            repository.getNotesForContentSync(req.contentId).firstOrNull { it.id == id }
+                ?: repository.getAllNotesSync().firstOrNull { it.id == id }
         }
         val now = System.currentTimeMillis()
         val bookTitle = req.bookTitle.ifBlank { existing?.bookTitle ?: deriveBookTitle(req.contentId) }
@@ -674,7 +900,7 @@ class WifiGospelStudioServer(
         val savedId = repository.saveNote(entity)
         val saved = entity.copy(id = if (savedId > 0L) savedId else entity.id)
         onActivity(if (existing == null) "Saved note on $chapterTitle" else "Updated note on $chapterTitle")
-        sendJson(output, 200, json.encodeToString(saved.toDto()))
+        sendJson(output, 200, json.encodeToString(saved.toDto()), acceptGzip, keepAlive)
     }
 
     private suspend fun handleToggleBookmark(
@@ -682,22 +908,30 @@ class WifiGospelStudioServer(
         input: BufferedInputStream,
         output: OutputStream,
         contentLength: Long,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
     ) {
         val body = readBodyUtf8(input, contentLength) ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid body"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid body"}""", acceptGzip, keepAlive)
             return
         }
         val req = runCatching { json.decodeFromString<ToggleBookmarkRequest>(body) }.getOrNull() ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""", acceptGzip, keepAlive)
             return
         }
-        val existing = repository.getAllBookmarksSync().firstOrNull {
-            it.contentId == req.contentId && it.verseNumber == req.verseNumber
+        val existing = repository.getBookmarksForContentSync(req.contentId).firstOrNull {
+            it.verseNumber == req.verseNumber
         }
         if (existing != null) {
             repository.deleteBookmark(existing)
             onActivity("Removed bookmark: ${existing.title}")
-            sendJson(output, 200, """{"ok":true,"bookmarked":false}""")
+            sendJson(
+                output,
+                200,
+                json.encodeToString(ToggleBookmarkResponse(ok = true, bookmarked = false, removedId = existing.id)),
+                acceptGzip,
+                keepAlive,
+            )
         } else {
             val chapter = repository.getContent(req.contentId)
             val title = req.title.ifBlank {
@@ -726,8 +960,15 @@ class WifiGospelStudioServer(
                     matchingBookmark = null,
                 )
             }
+            val created = repository.getBookmarksForContentSync(req.contentId).firstOrNull()?.toDto()
             onActivity("Bookmarked $title")
-            sendJson(output, 200, """{"ok":true,"bookmarked":true}""")
+            sendJson(
+                output,
+                200,
+                json.encodeToString(ToggleBookmarkResponse(ok = true, bookmarked = true, bookmark = created)),
+                acceptGzip,
+                keepAlive,
+            )
         }
     }
 
@@ -736,18 +977,20 @@ class WifiGospelStudioServer(
         input: BufferedInputStream,
         output: OutputStream,
         contentLength: Long,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
     ) {
         val body = readBodyUtf8(input, contentLength) ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid body"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid body"}""", acceptGzip, keepAlive)
             return
         }
         val req = runCatching { json.decodeFromString<ToggleHighlightRequest>(body) }.getOrNull() ?: run {
-            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""")
+            sendJson(output, 400, """{"ok":false,"error":"Invalid JSON"}""", acceptGzip, keepAlive)
             return
         }
         val nowHighlighted = repository.toggleHighlight(req.contentId, req.verseNumber)
         onActivity(if (nowHighlighted) "Highlighted verse ${req.verseNumber}" else "Removed highlight on verse ${req.verseNumber}")
-        sendJson(output, 200, """{"ok":true,"highlighted":$nowHighlighted}""")
+        sendJson(output, 200, """{"ok":true,"highlighted":$nowHighlighted}""", acceptGzip, keepAlive)
     }
 
     private suspend fun handleExportBackup(repository: GospelRepository, output: OutputStream) {
@@ -834,7 +1077,31 @@ class WifiGospelStudioServer(
         return String(bytes, 0, offset, Charsets.UTF_8)
     }
 
-    private fun handleFontsCss(output: OutputStream) {
+    private fun drainBody(input: BufferedInputStream, contentLength: Long) {
+        if (contentLength <= 0L || contentLength > 2 * 1024 * 1024L) return
+        var remaining = contentLength
+        val buf = ByteArray(4096)
+        while (remaining > 0L) {
+            val read = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+            if (read == -1) break
+            remaining -= read
+        }
+    }
+
+    private fun sendStudioHtml(output: OutputStream, acceptGzip: Boolean, keepAlive: Boolean) {
+        val bytes = if (acceptGzip) STUDIO_HTML_GZIP else STUDIO_HTML_BYTES
+        sendPreEncodedResponse(
+            output = output,
+            status = 200,
+            contentType = "text/html; charset=utf-8",
+            body = bytes,
+            isGzipped = acceptGzip,
+            cacheControl = "no-store",
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun handleFontsCss(output: OutputStream, acceptGzip: Boolean, keepAlive: Boolean) {
         val css = buildString {
             if (fontFaces.isEmpty()) {
                 append("/* Light system Akkurat font not present on this device */\n")
@@ -856,20 +1123,22 @@ class WifiGospelStudioServer(
             status = 200,
             contentType = "text/css; charset=utf-8",
             body = css.toByteArray(Charsets.UTF_8),
-            cacheControl = "public, max-age=3600",
+            cacheControl = "public, max-age=86400",
+            acceptGzip = acceptGzip,
+            keepAlive = keepAlive,
         )
     }
 
-    private fun handleFontFile(output: OutputStream, query: String) {
+    private fun handleFontFile(output: OutputStream, query: String, keepAlive: Boolean) {
         val idx = parseQueryParam(query, "i")?.toIntOrNull()
         val face = idx?.let { i -> fontFaces.firstOrNull { it.index == i } }
         if (face == null || !face.file.exists() || !face.file.canRead()) {
-            sendResponse(output, 404, "text/plain; charset=utf-8", "Font not found".toByteArray(Charsets.UTF_8))
+            sendResponse(output, 404, "text/plain; charset=utf-8", "Font not found".toByteArray(Charsets.UTF_8), keepAlive = keepAlive)
             return
         }
         val bytes = runCatching { face.file.readBytes() }.getOrNull()
         if (bytes == null) {
-            sendResponse(output, 404, "text/plain; charset=utf-8", "Font unreadable".toByteArray(Charsets.UTF_8))
+            sendResponse(output, 404, "text/plain; charset=utf-8", "Font unreadable".toByteArray(Charsets.UTF_8), keepAlive = keepAlive)
             return
         }
         sendResponse(
@@ -877,12 +1146,28 @@ class WifiGospelStudioServer(
             status = 200,
             contentType = face.mimeType,
             body = bytes,
-            cacheControl = "public, max-age=86400",
+            cacheControl = "public, max-age=604800, immutable",
+            acceptGzip = false,
+            keepAlive = keepAlive,
         )
     }
 
-    private fun sendJson(output: OutputStream, status: Int, body: String) {
-        sendResponse(output, status, "application/json; charset=utf-8", body.toByteArray(Charsets.UTF_8))
+    private fun sendJson(
+        output: OutputStream,
+        status: Int,
+        body: String,
+        acceptGzip: Boolean = false,
+        keepAlive: Boolean = false,
+    ) {
+        sendResponse(
+            output = output,
+            status = status,
+            contentType = "application/json; charset=utf-8",
+            body = body.toByteArray(Charsets.UTF_8),
+            cacheControl = "no-store",
+            acceptGzip = acceptGzip,
+            keepAlive = keepAlive,
+        )
     }
 
     private fun sendResponse(
@@ -891,6 +1176,30 @@ class WifiGospelStudioServer(
         contentType: String,
         body: ByteArray,
         cacheControl: String = "no-store",
+        acceptGzip: Boolean = false,
+        keepAlive: Boolean = false,
+    ) {
+        val useGzip = acceptGzip && body.size >= 512
+        val payload = if (useGzip) gzipBytes(body) else body
+        sendPreEncodedResponse(
+            output = output,
+            status = status,
+            contentType = contentType,
+            body = payload,
+            isGzipped = useGzip,
+            cacheControl = cacheControl,
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun sendPreEncodedResponse(
+        output: OutputStream,
+        status: Int,
+        contentType: String,
+        body: ByteArray,
+        isGzipped: Boolean,
+        cacheControl: String,
+        keepAlive: Boolean,
     ) {
         val reason = when (status) {
             200 -> "OK"
@@ -901,9 +1210,15 @@ class WifiGospelStudioServer(
         val header = buildString {
             append("HTTP/1.1 $status $reason\r\n")
             append("Content-Type: $contentType\r\n")
+            if (isGzipped) append("Content-Encoding: gzip\r\n")
             append("Content-Length: ${body.size}\r\n")
             append("Cache-Control: $cacheControl\r\n")
-            append("Connection: close\r\n\r\n")
+            if (keepAlive) {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=25, max=100\r\n\r\n")
+            } else {
+                append("Connection: close\r\n\r\n")
+            }
         }
         output.write(header.toByteArray(Charsets.US_ASCII))
         output.write(body)
@@ -993,6 +1308,15 @@ class WifiGospelStudioServer(
             }
             return candidates.minByOrNull { it.first }?.second
         }
+
+        private fun gzipBytes(input: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream(input.size / 2)
+            GZIPOutputStream(out).use { gz -> gz.write(input) }
+            return out.toByteArray()
+        }
+
+        private val STUDIO_HTML_BYTES: ByteArray by lazy { STUDIO_HTML.toByteArray(Charsets.UTF_8) }
+        private val STUDIO_HTML_GZIP: ByteArray by lazy { gzipBytes(STUDIO_HTML_BYTES) }
 
         private val STUDIO_HTML: String = """
 <!DOCTYPE html>
@@ -1135,7 +1459,14 @@ class WifiGospelStudioServer(
   .pane-title-wrap { min-width: 0; }
   .pane-title { font-size: 18px; font-weight: 600; letter-spacing: -0.015em; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pane-subtitle { font-size: 12.5px; color: var(--ink-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pane-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .pane-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .tr-pills { display: inline-flex; align-items: center; gap: 3px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .tr-pill {
+    border: none; background: transparent; color: var(--ink-muted); font-size: 11.5px; font-weight: 600;
+    padding: 3px 7px; border-radius: 4px; transition: background .1s, color .1s;
+  }
+  .tr-pill:hover { color: var(--ink); background: var(--surface-2); }
+  .tr-pill.active { background: var(--accent); color: var(--accent-fg); }
 
   .reader-scroll { flex: 1; overflow-y: auto; padding: 34px 28px 96px; }
   .reader-col { max-width: 680px; margin: 0 auto; font-family: var(--reader-font); font-size: var(--reader-size); line-height: 1.72; }
@@ -1171,9 +1502,9 @@ class WifiGospelStudioServer(
     display: flex; justify-content: space-between; gap: 12px;
   }
 
-  /* Right Study Notebook */
+  /* Right Study Notebook & Dictionary */
   .notebook {
-    width: 348px; flex-shrink: 0; border-left: 1px solid var(--border); background: var(--surface);
+    width: 356px; flex-shrink: 0; border-left: 1px solid var(--border); background: var(--surface);
     display: flex; flex-direction: column; min-height: 0;
   }
   .nb-head {
@@ -1182,6 +1513,29 @@ class WifiGospelStudioServer(
   }
   .nb-title { font-size: 13px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; }
   .nb-body { flex: 1; overflow-y: auto; padding: 14px 16px; }
+
+  .dict-card {
+    border: 1.5px solid var(--ink); border-radius: 8px; padding: 12px 13px; background: var(--bg);
+    margin-bottom: 16px;
+  }
+  .dict-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .dict-headword { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .dict-reading { font-size: 12.5px; color: var(--ink-muted); margin-left: 6px; font-weight: 400; }
+  .dict-source { font-size: 11px; color: var(--ink-muted); margin-top: 2px; }
+  .dict-tabs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
+  .dict-tab {
+    border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+    padding: 3px 8px; border-radius: 5px; font-size: 11.5px; font-weight: 500;
+  }
+  .dict-tab.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .dict-pins { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .dict-pin {
+    border: 1px solid var(--border); background: transparent; color: var(--ink-muted);
+    padding: 2px 7px; border-radius: 4px; font-size: 11px;
+  }
+  .dict-pin.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .dict-def { font-size: 13.5px; line-height: 1.58; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
+  .dict-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
 
   .composer {
     border: 1px solid var(--ink); border-radius: 8px; padding: 12px; background: var(--bg);
@@ -1214,9 +1568,9 @@ class WifiGospelStudioServer(
 
   /* Floating Text Selection Popover */
   .sel-pop {
-    position: fixed; z-index: 999; display: none; align-items: center; gap: 4px;
+    position: fixed; z-index: 999; display: none; align-items: center; gap: 3px;
     background: var(--ink); color: var(--bg); padding: 5px 6px; border-radius: 8px;
-    box-shadow: 0 10px 28px rgba(0,0,0,0.22); transform: translate(-50%, -100%);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.28); transform: translate(-50%, -100%);
   }
   .sel-pop button {
     border: none; background: transparent; color: inherit; font-size: 12px; font-weight: 500;
@@ -1224,6 +1578,7 @@ class WifiGospelStudioServer(
   }
   .sel-pop button:hover { background: rgba(255,255,255,0.16); }
   [data-theme="dark"] .sel-pop button:hover { background: rgba(0,0,0,0.16); }
+  .sel-sep { width: 1px; height: 15px; background: currentColor; opacity: 0.25; margin: 0 1px; }
 
   /* Toast */
   .toast {
@@ -1237,7 +1592,7 @@ class WifiGospelStudioServer(
   .empty-state { text-align: center; padding: 36px 14px; color: var(--ink-muted); font-size: 13px; line-height: 1.55; }
   @media (max-width: 1100px) {
     .rail { width: 240px; }
-    .notebook { width: 290px; }
+    .notebook { width: 300px; }
   }
 </style>
 </head>
@@ -1248,11 +1603,11 @@ class WifiGospelStudioServer(
       <div class="brand-dot"></div>
       <div class="brand-title">Gospel Library</div>
       <div class="brand-sub">Desktop Study Studio</div>
-      <span class="sync-pill" id="syncPill"><span class="sync-led" id="syncLed"></span><span id="syncText">Live on Light Phone</span></span>
+      <span class="sync-pill" id="syncPill" title="Connected to your Light Phone over local Wi-Fi"><span class="sync-led" id="syncLed"></span><span id="syncText">Live on Light Phone</span></span>
     </div>
     <div class="toolbar">
       <select id="trSelect" class="select" title="Bible Translation" style="display:none"></select>
-      <button id="btnSplit" class="btn" title="Compare JST/KJV or cross-reference two chapters side by side">Split View</button>
+      <button id="btnSplit" class="btn" title="Compare Bible translations or cross-reference two chapters side by side">Split View</button>
       <button id="btnPara" class="btn" title="Toggle 1830 Paragraph Mode vs Verse Mode">Paragraphs</button>
       <button id="btnFontDec" class="btn sm" title="Smaller text">A−</button>
       <button id="btnFontInc" class="btn sm" title="Larger text">A+</button>
@@ -1283,7 +1638,8 @@ class WifiGospelStudioServer(
             <div id="mainSub" class="pane-subtitle"></div>
           </div>
           <div class="pane-actions">
-            <button id="btnCompareJst" class="btn sm" style="display:none" title="Open Joseph Smith Translation side by side">Compare JST</button>
+            <div id="mainTrPills" class="tr-pills" style="display:none"></div>
+            <button id="btnCompareAlt" class="btn sm" style="display:none" title="Open another downloaded translation side by side">Compare</button>
             <button id="btnBookmark" class="btn sm">Bookmark</button>
             <button id="btnPrev" class="btn sm">← Prev</button>
             <button id="btnNext" class="btn sm">Next →</button>
@@ -1311,7 +1667,7 @@ class WifiGospelStudioServer(
       </section>
     </main>
 
-    <!-- RIGHT STUDY NOTEBOOK -->
+    <!-- RIGHT STUDY NOTEBOOK & DICTIONARY -->
     <aside class="notebook">
       <div class="nb-head">
         <div class="nb-title" id="nbHeading">Chapter Notes</div>
@@ -1323,6 +1679,8 @@ class WifiGospelStudioServer(
 </div>
 
 <div id="selPop" class="sel-pop">
+  <button id="popDefine" title="Define using downloaded dictionaries on your Light Phone (shortcut: D)">Define</button>
+  <span class="sel-sep" id="popSep"></span>
   <button id="popNote">Underline &amp; Note</button>
   <button id="popUnderline">Underline</button>
   <button id="popCopy">Copy</button>
@@ -1339,7 +1697,6 @@ const state = {
   chapter: null,
   splitChapter: null,
   splitOpen: false,
-  splitTargetNextClick: false,
   translationId: 'kjv',
   splitTranslationId: 'jst',
   allNotes: [],
@@ -1348,14 +1705,18 @@ const state = {
   searchScope: 'ALL',
   searchData: null,
   noteFilter: '',
-  composer: null, // { id, contentId, bookTitle, chapterTitle, anchorsEncoded, quotedText, noteText }
+  composer: null,
   activeNoteId: null,
+  dictLookup: null, // { loading, word, data, activeHitIdx, selection }
   paraMode: false,
   serifFont: false,
   fontSize: 19,
   theme: 'dark',
   pendingSelection: null,
 };
+
+const chapterCache = new Map();
+const defineCache = new Map();
 
 const $ = id => document.getElementById(id);
 
@@ -1396,6 +1757,41 @@ async function api(url, opts) {
   }
 }
 
+function cacheKey(contentId, trId) {
+  return contentId + '|' + (trId || 'kjv');
+}
+
+function syncCachedChapterNotes(contentId, updater) {
+  chapterCache.forEach((ch, key) => {
+    if (ch && ch.id === contentId) {
+      ch.notes = updater(ch.notes || []);
+    }
+  });
+  if (state.chapter && state.chapter.id === contentId) {
+    state.chapter.notes = updater(state.chapter.notes || []);
+  }
+  if (state.splitChapter && state.splitChapter.id === contentId) {
+    state.splitChapter.notes = updater(state.splitChapter.notes || []);
+  }
+}
+
+function syncCachedChapterBookmark(contentId, bookmarked) {
+  chapterCache.forEach(ch => {
+    if (ch && ch.id === contentId) ch.bookmarked = bookmarked;
+  });
+  if (state.chapter && state.chapter.id === contentId) state.chapter.bookmarked = bookmarked;
+  if (state.splitChapter && state.splitChapter.id === contentId) state.splitChapter.bookmarked = bookmarked;
+}
+
+function preferredCompareTranslation(currentTrId) {
+  const trs = (state.overview && state.overview.translations) || [];
+  // Prefer a downloaded modern translation (like ESV) over JST when reading KJV; otherwise JST/KJV
+  const downloadedModern = trs.find(t => t.id !== currentTrId && t.id !== 'kjv' && t.id !== 'jst');
+  if (downloadedModern) return downloadedModern;
+  const fallback = trs.find(t => t.id !== currentTrId);
+  return fallback || { id: currentTrId === 'jst' ? 'kjv' : 'jst', badge: currentTrId === 'jst' ? 'KJV' : 'JST' };
+}
+
 async function boot() {
   try {
     const [ov, notes, bms] = await Promise.all([
@@ -1407,6 +1803,7 @@ async function boot() {
     state.allNotes = notes;
     state.allBookmarks = bms;
     state.translationId = ov.activeTranslationId || 'kjv';
+    state.splitTranslationId = preferredCompareTranslation(state.translationId).id;
     populateTranslationSelects();
     renderRail();
     const initialId = ov.lastReadId || (ov.studyScreens[0] && ov.studyScreens[0].contentId) || 'scripture/bofm/1-ne/1';
@@ -1418,12 +1815,59 @@ async function boot() {
 }
 
 function populateTranslationSelects() {
-  const trs = state.overview.translations || [];
+  const trs = (state.overview && state.overview.translations) || [];
   ['trSelect', 'splitTrSelect'].forEach((id, idx) => {
     const sel = $(id);
     sel.innerHTML = trs.map(t => '<option value="' + esc(t.id) + '">' + esc(t.badge + ' · ' + t.name) + '</option>').join('');
     sel.value = idx === 0 ? state.translationId : state.splitTranslationId;
   });
+}
+
+function renderMainTranslationPills(ch) {
+  const wrap = $('mainTrPills');
+  const trs = (state.overview && state.overview.translations) || [];
+  if (!ch.isBible || trs.length <= 1) {
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'inline-flex';
+  wrap.innerHTML = trs.map(t =>
+    '<button class="tr-pill' + (t.id === ch.translationId ? ' active' : '') + '" data-tr="' + esc(t.id) + '" title="' + esc(t.name) + '">' + esc(t.badge) + '</button>'
+  ).join('');
+  wrap.querySelectorAll('[data-tr]').forEach(btn => {
+    btn.onclick = () => {
+      const nextTr = btn.dataset.tr;
+      if (nextTr === state.translationId) return;
+      state.translationId = nextTr;
+      $('trSelect').value = nextTr;
+      openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
+    };
+  });
+}
+
+async function fetchChapterCached(contentId, trId, forceRefresh) {
+  const key = cacheKey(contentId, trId);
+  if (!forceRefresh && chapterCache.has(key)) {
+    return chapterCache.get(key);
+  }
+  const ch = await api('/api/chapter?id=' + encodeURIComponent(contentId) + '&translation=' + encodeURIComponent(trId));
+  // Keep cache bounded
+  if (chapterCache.size > 48) {
+    const firstKey = chapterCache.keys().next().value;
+    if (firstKey) chapterCache.delete(firstKey);
+  }
+  chapterCache.set(key, ch);
+  return ch;
+}
+
+function prefetchNextChapter(ch, trId) {
+  if (!ch || !ch.nextId || document.hidden) return;
+  const key = cacheKey(ch.nextId, trId);
+  if (chapterCache.has(key)) return;
+  clearTimeout(prefetchNextChapter._t);
+  prefetchNextChapter._t = setTimeout(() => {
+    fetchChapterCached(ch.nextId, trId, false).catch(() => {});
+  }, 450);
 }
 
 async function openChapter(contentId, inSplit, opts) {
@@ -1436,7 +1880,7 @@ async function openChapter(contentId, inSplit, opts) {
   const scrollEl = inSplit ? $('splitScroll') : $('mainScroll');
   const savedScroll = preserveScroll ? scrollEl.scrollTop : 0;
 
-  const ch = await api('/api/chapter?id=' + encodeURIComponent(contentId) + '&translation=' + encodeURIComponent(tr));
+  const ch = await fetchChapterCached(contentId, tr, !!o.forceRefresh);
   if (inSplit) {
     state.splitChapter = ch;
     state.splitOpen = true;
@@ -1451,6 +1895,7 @@ async function openChapter(contentId, inSplit, opts) {
     }
     renderPane(ch, false, preserveScroll ? savedScroll : 0);
     renderNotebook();
+    prefetchNextChapter(ch, tr);
   }
   if (state.activeTab === 'library') renderRail();
 }
@@ -1492,8 +1937,16 @@ function renderPane(ch, isSplit, restoreScrollTop) {
   if (!isSplit) {
     $('trSelect').style.display = ch.isBible ? 'inline-block' : 'none';
     $('trSelect').value = ch.translationId;
-    $('btnCompareJst').style.display = ch.isBible ? 'inline-block' : 'none';
-    $('btnCompareJst').textContent = ch.translationId === 'jst' ? 'Compare KJV' : 'Compare JST';
+    renderMainTranslationPills(ch);
+    const cmpBtn = $('btnCompareAlt');
+    if (ch.isBible) {
+      const alt = preferredCompareTranslation(ch.translationId);
+      cmpBtn.style.display = 'inline-block';
+      cmpBtn.textContent = 'Compare ' + alt.badge;
+      cmpBtn.dataset.altTr = alt.id;
+    } else {
+      cmpBtn.style.display = 'none';
+    }
     $('btnBookmark').classList.toggle('active', !!ch.bookmarked);
     $('btnBookmark').textContent = ch.bookmarked ? 'Bookmarked ★' : 'Bookmark';
     $('btnPrev').disabled = !ch.prevId;
@@ -1622,6 +2075,16 @@ function renderRail() {
       }
     }
 
+    if (ov.hymnsClassic && ov.hymnsClassic.length) {
+      const open = state.expandedSection === 'hymns1985';
+      html += '<button class="tree-btn" data-sec="hymns1985"><span>Hymns (1985)</span><span class="tree-sub">' + ov.hymnsClassic.length + '</span></button>';
+      if (open) {
+        ov.hymnsClassic.forEach(h => {
+          html += '<button class="tree-btn" style="padding-left:18px;font-size:12.5px" data-open="' + esc(h.id) + '"><span>' + esc(h.title) + '</span></button>';
+        });
+      }
+    }
+
     body.innerHTML = html;
     body.querySelectorAll('[data-vol]').forEach(el => el.onclick = () => {
       state.expandedVol = state.expandedVol === el.dataset.vol ? null : el.dataset.vol;
@@ -1680,7 +2143,7 @@ function renderRail() {
       renderRail();
     });
     body.querySelectorAll('[data-open]').forEach(el => el.onclick = e => {
-      openChapter(el.dataset.open, state.splitOpen || e.shiftKey ? (e.shiftKey) : false);
+      openChapter(el.dataset.open, e.shiftKey);
     });
   } else if (state.activeTab === 'notes') {
     const q = state.noteFilter.toLowerCase();
@@ -1688,7 +2151,7 @@ function renderRail() {
       (n.chapterTitle + ' ' + n.bookTitle + ' ' + n.quotedText + ' ' + n.noteText).toLowerCase().includes(q));
     let html = '<input id="noteFilterInput" class="search-box" placeholder="Filter ' + state.allNotes.length + ' notes or #tags…" value="' + esc(state.noteFilter) + '" style="margin-bottom:10px">';
     if (!filtered.length) {
-      html += '<div class="empty-state">No study notes yet. Select any phrase while reading to underline and write a note.</div>';
+      html += '<div class="empty-state">No study notes yet. Select any phrase while reading to define, underline, or write a note.</div>';
     } else {
       filtered.forEach(n => {
         html += '<div class="list-card" data-open="' + esc(n.contentId) + '" data-nid="' + n.id + '">'
@@ -1720,14 +2183,86 @@ function renderRail() {
     body.innerHTML = html;
     body.querySelectorAll('[data-del-bm]').forEach(el => el.onclick = async e => {
       e.stopPropagation();
-      await api('/api/bookmark/delete?id=' + el.dataset.delBm, { method: 'POST' });
-      state.allBookmarks = await api('/api/bookmarks');
+      const bmId = Number(el.dataset.delBm);
+      const removed = state.allBookmarks.find(b => b.id === bmId);
+      await api('/api/bookmark/delete?id=' + bmId, { method: 'POST' });
+      state.allBookmarks = state.allBookmarks.filter(b => b.id !== bmId);
+      if (removed) {
+        const stillBookmarked = state.allBookmarks.some(b => b.contentId === removed.contentId);
+        syncCachedChapterBookmark(removed.contentId, stillBookmarked);
+        if (state.chapter && state.chapter.id === removed.contentId) {
+          $('btnBookmark').classList.toggle('active', stillBookmarked);
+          $('btnBookmark').textContent = stillBookmarked ? 'Bookmarked ★' : 'Bookmark';
+        }
+      }
       toast('Bookmark removed');
       renderRail();
-      if (state.chapter) await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
     });
     body.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openChapter(el.dataset.open, false));
   }
+}
+
+function renderDictionaryCardHtml() {
+  const dl = state.dictLookup;
+  if (!dl) return '';
+  if (dl.loading) {
+    return '<div class="dict-card"><div class="dict-top"><div><div class="dict-headword">' + esc(dl.word) + '</div><div class="dict-source">Looking up in phone dictionaries…</div></div><button class="btn sm" id="btnCloseDict">×</button></div></div>';
+  }
+  const d = dl.data;
+  if (!d) return '';
+  const hits = d.hits || [];
+  const activeHit = hits[dl.activeHitIdx] || hits[0] || null;
+  const headword = (activeHit && activeHit.headword) || d.headword || dl.word;
+  const reading = (activeHit && activeHit.reading) || d.reading || '';
+  const sourceLabel = (activeHit && activeHit.sourceLabel) || d.sourceLabel || '';
+  const defText = (activeHit && activeHit.definition) || d.definition || '';
+
+  let html = '<div class="dict-card">';
+  html += '<div class="dict-top"><div>'
+    + '<div class="dict-headword">' + esc(headword) + (reading ? '<span class="dict-reading">' + esc(reading) + '</span>' : '') + '</div>'
+    + (sourceLabel ? '<div class="dict-source">' + esc(sourceLabel) + '</div>' : '')
+    + '</div><button class="btn sm" id="btnCloseDict" title="Close definition">×</button></div>';
+
+  if (hits.length > 1) {
+    html += '<div class="dict-tabs">' + hits.map((h, i) =>
+      '<button class="dict-tab' + (i === (dl.activeHitIdx || 0) ? ' active' : '') + '" data-hit="' + i + '">' + esc(h.shortLabel) + '</button>'
+    ).join('') + '</div>';
+  }
+
+  if (activeHit && d.scope) {
+    const ov = d.dictOverrides || {};
+    const bookKey = d.scope.bookScopeKey;
+    const volKey = d.scope.volumeScopeKey;
+    const isBookPin = bookKey && ov[bookKey] === activeHit.dictId;
+    const isVolPin = volKey && ov[volKey] === activeHit.dictId;
+    html += '<div class="dict-pins">';
+    if (bookKey && d.scope.bookLabel) {
+      html += '<button class="dict-pin' + (isBookPin ? ' active' : '') + '" data-pin-scope="' + esc(bookKey) + '" data-pin-dict="' + (isBookPin ? '' : esc(activeHit.dictId)) + '">'
+        + (isBookPin ? '★ ' : '☆ ') + esc(d.scope.bookLabel) + '</button>';
+    }
+    if (volKey && d.scope.volumeLabel) {
+      html += '<button class="dict-pin' + (isVolPin ? ' active' : '') + '" data-pin-scope="' + esc(volKey) + '" data-pin-dict="' + (isVolPin ? '' : esc(activeHit.dictId)) + '">'
+        + (isVolPin ? '★ ' : '☆ ') + esc(d.scope.volumeLabel) + '</button>';
+    }
+    html += '</div>';
+  }
+
+  if (d.found && defText) {
+    html += '<div class="dict-def">' + esc(defText) + '</div>';
+  } else if (!(d.installedDicts && d.installedDicts.length)) {
+    html += '<div class="dict-def" style="color:var(--ink-muted)">No offline dictionaries downloaded on your Light Phone yet. Download Webster’s 1828, Modern English, or Classic Literary in Gospel Library → Settings → Dictionaries.</div>';
+  } else {
+    html += '<div class="dict-def" style="color:var(--ink-muted)">No entry found for “' + esc(dl.word) + '” in ' + esc(d.installedDicts.join(', ')) + '.</div>';
+  }
+
+  if (d.found && defText) {
+    html += '<div class="dict-foot"><span class="hint">From phone dictionary</span><div>'
+      + '<button class="btn sm" id="btnCopyDef">Copy</button> '
+      + (dl.selection && !dl.selection.inSplit ? '<button class="btn sm primary" id="btnDefToNote">Add to Note</button>' : '')
+      + '</div></div>';
+  }
+  html += '</div>';
+  return html;
 }
 
 function renderNotebook() {
@@ -1736,6 +2271,8 @@ function renderNotebook() {
   const ch = state.chapter;
   $('nbHeading').textContent = ch ? ('Notes · ' + ch.title + ' (' + (ch.notes ? ch.notes.length : 0) + ')') : 'Study Notes';
   let html = '';
+
+  html += renderDictionaryCardHtml();
 
   if (state.composer) {
     const c = state.composer;
@@ -1749,8 +2286,8 @@ function renderNotebook() {
   }
 
   const notes = (ch && ch.notes) ? ch.notes : [];
-  if (!notes.length && !state.composer) {
-    html += '<div class="empty-state">Select any words in the chapter to underline &amp; take a note — or click <b>+ Note</b> above for a chapter-level study note.<br><br>Everything you write syncs directly to your Light Phone.</div>';
+  if (!notes.length && !state.composer && !state.dictLookup) {
+    html += '<div class="empty-state">Select any word or phrase to <b>Define</b> (using your phone’s downloaded dictionaries), <b>Underline</b>, or take a <b>Note</b> — or click <b>+ Note</b> above.<br><br>Everything syncs live to your Light Phone.</div>';
   } else {
     notes.forEach(n => {
       html += '<div class="note-card' + (state.activeNoteId === n.id ? ' active' : '') + '" data-id="' + n.id + '">'
@@ -1762,7 +2299,57 @@ function renderNotebook() {
     });
   }
   body.innerHTML = html;
-  body.scrollTop = state.composer ? 0 : prevNbScroll;
+  body.scrollTop = (state.composer || state.dictLookup) ? 0 : prevNbScroll;
+
+  if ($('btnCloseDict')) {
+    $('btnCloseDict').onclick = () => { state.dictLookup = null; renderNotebook(); };
+  }
+  body.querySelectorAll('[data-hit]').forEach(el => el.onclick = () => {
+    if (!state.dictLookup) return;
+    state.dictLookup.activeHitIdx = Number(el.dataset.hit);
+    renderNotebook();
+  });
+  body.querySelectorAll('[data-pin-scope]').forEach(el => el.onclick = async () => {
+    if (!state.dictLookup || !state.dictLookup.data) return;
+    const scopeKey = el.dataset.pinScope;
+    const dictId = el.dataset.pinDict || null;
+    const updatedOverrides = await api('/api/dict/override', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scopeKey, dictId }),
+    });
+    state.dictLookup.data.dictOverrides = updatedOverrides;
+    defineCache.clear();
+    toast(dictId ? 'Favorite dictionary pinned on Light Phone' : 'Dictionary override cleared');
+    renderNotebook();
+  });
+  if ($('btnCopyDef')) {
+    $('btnCopyDef').onclick = () => {
+      const dl = state.dictLookup;
+      if (!dl || !dl.data) return;
+      const hit = (dl.data.hits || [])[dl.activeHitIdx || 0] || dl.data;
+      navigator.clipboard.writeText(hit.headword + ' (' + (hit.sourceLabel || 'Dictionary') + '): ' + hit.definition);
+      toast('Definition copied');
+    };
+  }
+  if ($('btnDefToNote')) {
+    $('btnDefToNote').onclick = () => {
+      const dl = state.dictLookup;
+      if (!dl || !dl.data || !state.chapter) return;
+      const hit = (dl.data.hits || [])[dl.activeHitIdx || 0] || dl.data;
+      const sel = dl.selection;
+      const shortSource = hit.shortLabel || hit.sourceLabel || 'Dictionary';
+      const prefill = hit.headword + ' (' + shortSource + '): ' + hit.definition;
+      state.composer = {
+        id: null,
+        contentId: state.chapter.id,
+        chapterTitle: state.chapter.title,
+        anchorsEncoded: sel ? sel.anchorsEncoded : '',
+        quotedText: sel ? sel.quotedText : hit.headword,
+        noteText: prefill,
+      };
+      renderNotebook();
+    };
+  }
 
   if ($('noteEditor')) {
     const ed = $('noteEditor');
@@ -1788,9 +2375,16 @@ function renderNotebook() {
   body.querySelectorAll('[data-del-note]').forEach(el => el.onclick = async () => {
     const nid = Number(el.dataset.delNote);
     await api('/api/notes/delete?id=' + nid, { method: 'POST' });
-    state.allNotes = await api('/api/notes');
+    state.allNotes = state.allNotes.filter(n => n.id !== nid);
+    syncCachedChapterNotes(ch.id, list => list.filter(n => n.id !== nid));
+    if (state.activeNoteId === nid) state.activeNoteId = null;
     toast('Note deleted');
-    await openChapter(ch.id, false, { preserveScroll: true, keepComposer: true });
+    renderPane(state.chapter, false, $('mainScroll').scrollTop);
+    if (state.splitChapter && state.splitOpen && state.splitChapter.id === ch.id) {
+      renderPane(state.splitChapter, true, $('splitScroll').scrollTop);
+    }
+    renderNotebook();
+    if (state.activeTab === 'notes') renderRail();
   });
 }
 
@@ -1807,28 +2401,71 @@ async function saveComposerNote() {
     noteText: text,
     scrollPermille: state.composer.scrollPermille || 0,
   };
-  await api('/api/notes', {
+  const saved = await api('/api/notes', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   state.composer = null;
-  state.allNotes = await api('/api/notes');
+  state.activeNoteId = saved.id;
+  state.allNotes = [saved, ...state.allNotes.filter(n => n.id !== saved.id)];
+  syncCachedChapterNotes(saved.contentId, list => [saved, ...list.filter(n => n.id !== saved.id)]);
   toast('Saved to Light Phone');
-  await openChapter(state.chapter.id, false, { preserveScroll: true });
+  renderPane(state.chapter, false, $('mainScroll').scrollTop);
+  if (state.splitChapter && state.splitOpen && state.splitChapter.id === saved.contentId) {
+    renderPane(state.splitChapter, true, $('splitScroll').scrollTop);
+  }
+  renderNotebook();
+  if (state.activeTab === 'notes') renderRail();
 }
 
-// Selection handling for exact word anchoring matching Light Phone WordNoteUtils
-function computeSelectionInMain() {
+async function lookupSelectedWord(sel) {
+  if (!sel) return;
+  const ch = sel.inSplit ? state.splitChapter : state.chapter;
+  if (!ch) return;
+  const word = (sel.quotedText || '').trim();
+  if (!word) return;
+  const key = ch.id + '|' + ch.translationId + '|' + sel.pidx + '|' + sel.startChar + '|' + word.toLowerCase();
+  if (defineCache.has(key)) {
+    state.dictLookup = { loading: false, word, data: defineCache.get(key), activeHitIdx: 0, selection: sel };
+    renderNotebook();
+    return;
+  }
+  state.dictLookup = { loading: true, word, data: null, activeHitIdx: 0, selection: sel };
+  renderNotebook();
+  try {
+    const url = '/api/define?contentId=' + encodeURIComponent(ch.id)
+      + '&pidx=' + encodeURIComponent(sel.pidx)
+      + '&offset=' + encodeURIComponent(sel.startChar)
+      + '&word=' + encodeURIComponent(word)
+      + '&translation=' + encodeURIComponent(ch.translationId || 'kjv')
+      + (sel.vnum != null ? '&vnum=' + encodeURIComponent(sel.vnum) : '');
+    const data = await api(url);
+    defineCache.set(key, data);
+    state.dictLookup = { loading: false, word, data, activeHitIdx: 0, selection: sel };
+    renderNotebook();
+  } catch (e) {
+    state.dictLookup = null;
+    renderNotebook();
+    toast('Could not look up definition');
+  }
+}
+
+// Selection handling for exact word anchoring matching Light Phone WordNoteUtils (supports both Main & Split panes)
+function computeSelectionInStage() {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const text = sel.toString().trim();
   if (!text) return null;
   const range = sel.getRangeAt(0);
   const mainEl = $('mainContent');
-  if (!mainEl.contains(range.commonAncestorContainer)) return null;
+  const splitEl = $('splitContent');
+  const inMain = mainEl.contains(range.commonAncestorContainer);
+  const inSplit = !inMain && splitEl && splitEl.contains(range.commonAncestorContainer);
+  if (!inMain && !inSplit) return null;
+  const container = inSplit ? splitEl : mainEl;
 
   let node = range.startContainer;
-  while (node && node !== mainEl && !(node.classList && node.classList.contains('verse'))) {
+  while (node && node !== container && !(node.classList && node.classList.contains('verse'))) {
     node = node.parentNode;
   }
   if (!node || !node.dataset || node.dataset.pidx == null) return null;
@@ -1838,7 +2475,6 @@ function computeSelectionInMain() {
   if (!vtextEl) return null;
   const fullText = vtextEl.textContent || '';
 
-  // Compute character offsets relative to vtextEl
   const preRange = document.createRange();
   preRange.selectNodeContents(vtextEl);
   try {
@@ -1849,7 +2485,7 @@ function computeSelectionInMain() {
 
   const rect = range.getBoundingClientRect();
   return {
-    pidx, vnum, startChar, endChar,
+    inSplit, pidx, vnum, startChar, endChar,
     quotedText: fullText.slice(startChar, endChar).trim() || text,
     anchorsEncoded: endChar > startChar ? (pidx + ':' + startChar + ':' + endChar) : '',
     x: rect.left + rect.width / 2,
@@ -1859,11 +2495,14 @@ function computeSelectionInMain() {
 
 document.addEventListener('mouseup', () => {
   setTimeout(() => {
-    const info = computeSelectionInMain();
+    const info = computeSelectionInStage();
     const pop = $('selPop');
     if (info && info.quotedText.length > 0) {
       state.pendingSelection = info;
-      pop.style.left = Math.max(120, Math.min(window.innerWidth - 120, info.x)) + 'px';
+      $('popNote').style.display = info.inSplit ? 'none' : 'inline-block';
+      $('popUnderline').style.display = info.inSplit ? 'none' : 'inline-block';
+      $('popSep').style.display = info.inSplit ? 'none' : 'inline-block';
+      pop.style.left = Math.max(140, Math.min(window.innerWidth - 140, info.x)) + 'px';
       pop.style.top = Math.max(64, info.y) + 'px';
       pop.style.display = 'flex';
     } else {
@@ -1871,6 +2510,13 @@ document.addEventListener('mouseup', () => {
     }
   }, 10);
 });
+
+$('popDefine').onclick = () => {
+  const s = state.pendingSelection;
+  $('selPop').style.display = 'none';
+  if (!s) return;
+  lookupSelectedWord(s);
+};
 
 $('popNote').onclick = () => {
   const s = state.pendingSelection;
@@ -1889,23 +2535,30 @@ $('popUnderline').onclick = async () => {
   $('selPop').style.display = 'none';
   if (!s || !state.chapter) return;
   window.getSelection().removeAllRanges();
-  await api('/api/notes', {
+  const saved = await api('/api/notes', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       contentId: state.chapter.id, chapterTitle: state.chapter.title,
       anchorsEncoded: s.anchorsEncoded, quotedText: s.quotedText, noteText: '',
     }),
   });
-  state.allNotes = await api('/api/notes');
+  state.allNotes = [saved, ...state.allNotes.filter(n => n.id !== saved.id)];
+  syncCachedChapterNotes(saved.contentId, list => [saved, ...list.filter(n => n.id !== saved.id)]);
   toast('Underlined on Light Phone');
-  await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
+  renderPane(state.chapter, false, $('mainScroll').scrollTop);
+  if (state.splitChapter && state.splitOpen && state.splitChapter.id === saved.contentId) {
+    renderPane(state.splitChapter, true, $('splitScroll').scrollTop);
+  }
+  renderNotebook();
+  if (state.activeTab === 'notes') renderRail();
 };
 
 $('popCopy').onclick = () => {
   const s = state.pendingSelection;
   $('selPop').style.display = 'none';
-  if (!s || !state.chapter) return;
-  const citation = state.chapter.title + (s.vnum ? ':' + s.vnum : '');
+  const ch = s && s.inSplit ? state.splitChapter : state.chapter;
+  if (!s || !ch) return;
+  const citation = ch.title + (s.vnum ? ':' + s.vnum : '');
   navigator.clipboard.writeText('“' + s.quotedText + '” — ' + citation);
   toast('Copied quote with citation');
 };
@@ -1928,10 +2581,11 @@ $('splitTrSelect').onchange = e => {
   if (state.splitChapter) openChapter(state.splitChapter.id, true, { preserveScroll: true });
 };
 
-$('btnCompareJst').onclick = () => {
+$('btnCompareAlt').onclick = () => {
   if (!state.chapter) return;
-  state.splitTranslationId = state.chapter.translationId === 'jst' ? 'kjv' : 'jst';
-  $('splitTrSelect').value = state.splitTranslationId;
+  const altTr = $('btnCompareAlt').dataset.altTr || preferredCompareTranslation(state.chapter.translationId).id;
+  state.splitTranslationId = altTr;
+  $('splitTrSelect').value = altTr;
   openChapter(state.chapter.id, true);
 };
 
@@ -1942,8 +2596,9 @@ $('btnSplit').onclick = () => {
     $('btnSplit').classList.remove('active');
   } else if (state.chapter) {
     state.splitTranslationId = state.chapter.isBible
-      ? (state.chapter.translationId === 'jst' ? 'kjv' : 'jst')
+      ? preferredCompareTranslation(state.chapter.translationId).id
       : state.translationId;
+    $('splitTrSelect').value = state.splitTranslationId;
     openChapter(state.chapter.id, true);
   }
 };
@@ -1989,9 +2644,15 @@ $('btnBookmark').onclick = async () => {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ contentId: state.chapter.id, title: state.chapter.title }),
   });
-  state.allBookmarks = await api('/api/bookmarks');
+  if (r.bookmarked && r.bookmark) {
+    state.allBookmarks = [r.bookmark, ...state.allBookmarks.filter(b => b.id !== r.bookmark.id)];
+  } else if (!r.bookmarked && r.removedId != null) {
+    state.allBookmarks = state.allBookmarks.filter(b => b.id !== r.removedId);
+  }
+  syncCachedChapterBookmark(state.chapter.id, !!r.bookmarked);
+  $('btnBookmark').classList.toggle('active', !!r.bookmarked);
+  $('btnBookmark').textContent = r.bookmarked ? 'Bookmarked ★' : 'Bookmark';
   toast(r.bookmarked ? 'Bookmarked on Light Phone' : 'Bookmark removed');
-  await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
   if (state.activeTab === 'bookmarks') renderRail();
 };
 
@@ -2011,6 +2672,14 @@ document.addEventListener('keydown', e => {
   if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
   if (e.key === 'ArrowLeft' && state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false });
   if (e.key === 'ArrowRight' && state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false });
+  if ((e.key === 'd' || e.key === 'D') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const info = computeSelectionInStage();
+    if (info && info.quotedText) {
+      e.preventDefault();
+      $('selPop').style.display = 'none';
+      lookupSelectedWord(info);
+    }
+  }
 });
 
 // Keep phone server alive while user is actively reading/scrolling/typing; stay silent when idle so 5-min auto-stop saves battery

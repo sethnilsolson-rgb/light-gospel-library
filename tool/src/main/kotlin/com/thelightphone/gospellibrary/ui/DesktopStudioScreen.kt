@@ -244,7 +244,7 @@ class DesktopStudioScreen(
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 LightText(
-                                    text = "1. Connect your computer to the same Wi-Fi.\n2. Open the address above in Chrome, Safari, or any browser.\n3. Read scriptures, compare KJV & JST side by side, search offline, underline phrases, and type study notes — everything syncs live to your Light Phone.\n4. You can turn off the phone screen to save battery. Studio turns off automatically after 5 min of inactivity.",
+                                    text = "1. Connect your computer to the same Wi-Fi.\n2. Open the address above in Chrome, Safari, or any browser.\n3. Read scriptures, compare all downloaded Bible translations side by side, define words with your offline dictionaries, underline, and write notes — synced live to your Light Phone.\n4. Keeps running if you lock the screen (auto-stops after 5 min idle). Keep the screen on for fastest Wi-Fi speed.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
