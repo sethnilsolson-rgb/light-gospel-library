@@ -1433,4 +1433,45 @@ class GospelLibraryTest {
         // Already-numbered list is returned unchanged
         assertEquals(upgraded, ConferenceParagraphFormatter.applyParagraphNumbersIfMissing(upgraded))
     }
+
+    @Test
+    fun hymnNoteUnderlinesAndPagedAnchorResolutionStayStableAcrossMultiLineStanzas() {
+        val stanza = "1. Come, Thou Fount of every blessing,\nTune my heart to sing Thy grace;\nStreams of mercy, never ceasing,\nCall for songs of loudest praise."
+        val sliceStart = stanza.indexOf("Streams of mercy")
+        val sliceText = stanza.substring(sliceStart)
+
+        val anchor = WordNoteUtils.extractWordAnchor(stanza, paragraphIndex = 0, charIndex = stanza.indexOf("mercy") + 1)
+        assertNotNull(anchor)
+        assertEquals("mercy", WordNoteUtils.extractWordText(stanza, anchor))
+
+        val annotated = WordNoteUtils.buildUnderlinedText(
+            text = sliceText,
+            paragraphIndex = 0,
+            sliceOffsetInParagraph = sliceStart,
+            savedAnchors = listOf(anchor),
+            selectedAnchors = emptyList(),
+        )
+        assertEquals(sliceText, annotated.text)
+        assertEquals(1, annotated.spanStyles.size)
+        val span = annotated.spanStyles.first()
+        assertEquals("mercy", sliceText.substring(span.start, span.end))
+
+        // Verify pageIndexForPermille and pageIndexForAnchor round-trip cleanly on a 2-page hymn
+        val page0 = GospelReaderPage(
+            pageIndex = 0,
+            slices = listOf(GospelPageSlice(0, null, false, stanza.substring(0, sliceStart).trimEnd(), false, 0)),
+            permilleStart = 0,
+        )
+        val page1 = GospelReaderPage(
+            pageIndex = 1,
+            slices = listOf(GospelPageSlice(0, null, false, sliceText, true, sliceStart)),
+            permilleStart = 520,
+        )
+        val pages = listOf(page0, page1)
+        assertEquals(0, GospelReaderPaginator.pageIndexForPermille(pages, 0))
+        assertEquals(1, GospelReaderPaginator.pageIndexForPermille(pages, 520))
+        assertEquals(1, GospelReaderPaginator.pageIndexForPermille(pages, 800))
+        assertEquals(1, GospelReaderPaginator.pageIndexForAnchor(pages, page1.startAnchor()!!))
+        assertEquals(0, GospelReaderPaginator.pageIndexForAnchor(pages, page0.startAnchor()!!))
+    }
 }

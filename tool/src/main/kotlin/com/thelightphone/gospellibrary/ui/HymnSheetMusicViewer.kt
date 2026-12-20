@@ -51,6 +51,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -466,6 +467,7 @@ internal fun HymnSheetMusicViewer(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = sidePadDp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (onPrevHymn != null) {
@@ -473,6 +475,8 @@ internal fun HymnSheetMusicViewer(
                                     text = "← ${prevLabel ?: "Prev"}",
                                     variant = LightTextVariant.Detail,
                                     color = inkColor.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
                                         .weight(1f)
                                         .lightClickable { onPrevHymn() },
@@ -480,13 +484,20 @@ internal fun HymnSheetMusicViewer(
                             } else {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
-                            if (onNextHymn != null) {
-                                LightText(
-                                    text = "${nextLabel ?: "Next"} →",
-                                    variant = LightTextVariant.Detail,
-                                    color = inkColor.copy(alpha = 0.72f),
-                                    modifier = Modifier.lightClickable { onNextHymn() },
-                                )
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                if (onNextHymn != null) {
+                                    LightText(
+                                        text = "${nextLabel ?: "Next"} →",
+                                        variant = LightTextVariant.Detail,
+                                        color = inkColor.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.lightClickable { onNextHymn() },
+                                    )
+                                }
                             }
                         }
                     } else {

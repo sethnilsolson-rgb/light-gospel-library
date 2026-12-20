@@ -99,6 +99,7 @@ import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
+import com.thelightphone.sdk.ui.designVerticalPxToDp
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -1622,30 +1623,36 @@ class ReaderScreen(
         }
 
         // Keep paged reading position anchored to the exact (verse, charOffset) when pages recalculate
-        // (e.g. Full Screen 2-frame viewport resize or font size toggle) WITHOUT overwriting pinnedAnchor!
-        LaunchedEffect(pages, pageMode, chapter?.id) {
-            if (pageMode == ReaderPageMode.PAGED && pages.isNotEmpty()) {
-                val pending = pendingScrollRestore
-                val resolved = if (pending != null) {
-                    val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pending.permille)
-                    pinnedAnchor = pages[mapped].startAnchor()
-                    pagedAnchorPermille = pages[mapped].permilleStart
-                    viewModel.consumePendingScrollRestore()
-                    mapped
+        // (e.g. Full Screen viewport resize or font size toggle) WITHOUT overwriting pinnedAnchor!
+        LaunchedEffect(pages, pageMode, chapter?.id, pendingScrollRestore?.token) {
+            if (pageMode != ReaderPageMode.PAGED) return@LaunchedEffect
+            val pending = pendingScrollRestore
+            if (pages.isEmpty()) {
+                if (pending != null) {
+                    pagedAnchorPermille = pending.permille
+                }
+                return@LaunchedEffect
+            }
+            val resolved = if (pending != null) {
+                val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pending.permille)
+                pinnedAnchor = pages[mapped].startAnchor()
+                pagedAnchorPermille = pages[mapped].permilleStart
+                viewModel.consumePendingScrollRestore()
+                mapped
+            } else {
+                val anchor = pinnedAnchor
+                if (anchor != null) {
+                    GospelReaderPaginator.pageIndexForAnchor(pages, anchor)
                 } else {
-                    val anchor = pinnedAnchor
-                    if (anchor != null) {
-                        GospelReaderPaginator.pageIndexForAnchor(pages, anchor)
-                    } else {
-                        val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pagedAnchorPermille)
-                        pinnedAnchor = pages[mapped].startAnchor()
-                        mapped
-                    }
+                    val mapped = GospelReaderPaginator.pageIndexForPermille(pages, pagedAnchorPermille)
+                    pinnedAnchor = pages[mapped].startAnchor()
+                    mapped
                 }
-                currentPageIdx = resolved.coerceIn(0, pages.lastIndex)
-                chapter?.id?.let { id ->
-                    viewModel.onScrollPositionChanged(id, pages[currentPageIdx].permilleStart)
-                }
+            }
+            val clampedIdx = resolved.coerceIn(0, pages.lastIndex)
+            currentPageIdx = clampedIdx
+            chapter?.id?.let { id ->
+                viewModel.onScrollPositionChanged(id, pages[clampedIdx].permilleStart)
             }
         }
 
@@ -1722,26 +1729,15 @@ class ReaderScreen(
         }
         val isBookmarked = matchedBookmark != null
 
-        // Restore target scroll / page position (0 for new chapters, exact px when returning from
-        // note editor, saved permille for bookmarks/flip-backs/mode/font changes)
-        LaunchedEffect(pendingScrollRestore, chapter?.id, chapter?.langCode, fontSize, pageMode, pages.size) {
+        // Restore target scroll position in Scroll mode (Paged mode restores via the dedicated
+        // paginated LaunchedEffect above so pendingScrollRestore is only consumed once).
+        LaunchedEffect(pendingScrollRestore, chapter?.id, chapter?.langCode, fontSize, pageMode) {
+            if (pageMode == ReaderPageMode.PAGED) return@LaunchedEffect
             val pending = pendingScrollRestore ?: return@LaunchedEffect
             if (chapter == null) return@LaunchedEffect
             val targetPermille = pending.permille
             val exactPx = pending.exactPx
-            if (pageMode == ReaderPageMode.PAGED) {
-                pagedAnchorPermille = targetPermille
-                if (pages.isNotEmpty()) {
-                    val mapped = GospelReaderPaginator.pageIndexForPermille(pages, targetPermille)
-                    currentPageIdx = mapped.coerceIn(0, pages.lastIndex)
-                    pinnedAnchor = pages[currentPageIdx].startAnchor()
-                    pagedAnchorPermille = pages[currentPageIdx].permilleStart
-                    viewModel.consumePendingScrollRestore()
-                    chapter?.id?.let { id ->
-                        viewModel.onScrollPositionChanged(id, pages[currentPageIdx].permilleStart)
-                    }
-                }
-            } else {
+            run {
                 if (exactPx != null && exactPx > 0) {
                     withFrameNanos { }
                     val maxVal = withTimeoutOrNull(1200L) {
@@ -2463,11 +2459,12 @@ class ReaderScreen(
                             }
                         }
 
-                        // Secondary Sub-header: Subtitle, Hymn Music/Lyrics Toggle, Page/Scroll & Font Size
+                        // Secondary Sub-header: fixed single-line height so paged viewport never oscillates
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = sidePadDp, end = sidePadDp, top = 4.dp, bottom = 4.dp),
+                                .height(36f.designVerticalPxToDp())
+                                .padding(horizontal = sidePadDp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val subText = when {
@@ -3095,6 +3092,7 @@ class ReaderScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(end = sidePadDp, top = 8.dp, bottom = 12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         if (currentChapter.prevId != null) {
@@ -3102,6 +3100,8 @@ class ReaderScreen(
                                                 text = "← ${currentChapter.prevLabel ?: "Previous"}",
                                                 variant = LightTextVariant.Detail,
                                                 lighten = true,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .lightClickable {
@@ -3112,15 +3112,22 @@ class ReaderScreen(
                                             Spacer(modifier = Modifier.weight(1f))
                                         }
 
-                                        if (currentChapter.nextId != null) {
-                                            LightText(
-                                                text = "${currentChapter.nextLabel ?: "Next"} →",
-                                                variant = LightTextVariant.Detail,
-                                                lighten = true,
-                                                modifier = Modifier.lightClickable {
-                                                    viewModel.loadContent(currentChapter.nextId)
-                                                }
-                                            )
+                                        Box(
+                                            modifier = Modifier.weight(1f),
+                                            contentAlignment = Alignment.CenterEnd,
+                                        ) {
+                                            if (currentChapter.nextId != null) {
+                                                LightText(
+                                                    text = "${currentChapter.nextLabel ?: "Next"} →",
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.lightClickable {
+                                                        viewModel.loadContent(currentChapter.nextId)
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 } else {
@@ -3130,31 +3137,42 @@ class ReaderScreen(
                         }
                     }
 
-                    // Quiet Bottom Page Bar in Paged Mode (always visible during note word selection even in Full Screen)
-                    if ((!isFullScreen || isSelectingNoteWords) && !activeSheetMusic && pageMode == ReaderPageMode.PAGED && chapter != null) {
-                        val canGoBack = if (isSelectingNoteWords) {
+                    // Quiet Bottom Page Bar in Paged Mode (strictly fixed single-line height & always
+                    // reserved in Paged mode so long hymn/talk prev/next labels NEVER resize the
+                    // viewport or trigger a repagination oscillation loop!)
+                    if ((!isFullScreen || isSelectingNoteWords) && !activeSheetMusic && pageMode == ReaderPageMode.PAGED) {
+                        val currentChapter = chapter
+                        val canGoBack = if (currentChapter == null) {
+                            false
+                        } else if (isSelectingNoteWords) {
                             currentPageIdx > 0
                         } else {
-                            currentPageIdx > 0 || chapter?.prevId != null
+                            currentPageIdx > 0 || currentChapter.prevId != null
                         }
-                        val canGoForward = if (isSelectingNoteWords) {
+                        val canGoForward = if (currentChapter == null) {
+                            false
+                        } else if (isSelectingNoteWords) {
                             pages.isNotEmpty() && currentPageIdx < pages.lastIndex
                         } else {
-                            (pages.isNotEmpty() && currentPageIdx < pages.lastIndex) || chapter?.nextId != null
+                            (pages.isNotEmpty() && currentPageIdx < pages.lastIndex) || currentChapter.nextId != null
                         }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = sidePadDp, vertical = 8.dp),
+                                .height(42f.designVerticalPxToDp())
+                                .padding(horizontal = sidePadDp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (canGoBack) {
                                 LightText(
-                                    text = if (currentPageIdx > 0) "← Prev" else "← ${chapter?.prevLabel ?: "Prev"}",
+                                    text = if (currentPageIdx > 0) "← Prev" else "← ${currentChapter?.prevLabel ?: "Prev"}",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
                                         .weight(1f)
+                                        .padding(end = 4.dp)
                                         .lightClickable {
                                             if (isSelectingNoteWords) {
                                                 goPrevPageInChapterOnly()
@@ -3172,6 +3190,8 @@ class ReaderScreen(
                                     text = "${currentPageIdx + 1} / ${pages.size}",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp),
                                 )
                             }
@@ -3185,17 +3205,21 @@ class ReaderScreen(
                                         text = if (pages.isNotEmpty() && currentPageIdx < pages.lastIndex) {
                                             "Next →"
                                         } else {
-                                            "${chapter?.nextLabel ?: "Next"} →"
+                                            "${currentChapter?.nextLabel ?: "Next"} →"
                                         },
                                         variant = LightTextVariant.Detail,
                                         lighten = true,
-                                        modifier = Modifier.lightClickable {
-                                            if (isSelectingNoteWords) {
-                                                goNextPageInChapterOnly()
-                                            } else {
-                                                goNextPageOrChapter()
-                                            }
-                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .padding(start = 4.dp)
+                                            .lightClickable {
+                                                if (isSelectingNoteWords) {
+                                                    goNextPageInChapterOnly()
+                                                } else {
+                                                    goNextPageOrChapter()
+                                                }
+                                            },
                                     )
                                 }
                             }
