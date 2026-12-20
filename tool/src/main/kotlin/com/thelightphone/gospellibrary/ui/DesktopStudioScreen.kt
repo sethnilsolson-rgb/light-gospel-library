@@ -62,11 +62,19 @@ class DesktopStudioViewModel(
     private val _activityLog = MutableStateFlow<List<String>>(emptyList())
     val activityLog: StateFlow<List<String>> = _activityLog.asStateFlow()
 
+    private val _autoStopped = MutableStateFlow(false)
+    val autoStopped: StateFlow<Boolean> = _autoStopped.asStateFlow()
+
     private var server: WifiGospelStudioServer? = null
+    private var hasAutoStarted: Boolean = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        if (_serverUrl.value == null) startServer()
+        server?.markPhoneForeground(true)
+        if (!hasAutoStarted && _serverUrl.value == null) {
+            hasAutoStarted = true
+            startServer()
+        }
     }
 
     override fun onScreenHide(screen: SimpleLightScreen<Unit>) {
@@ -75,19 +83,26 @@ class DesktopStudioViewModel(
     }
 
     override fun onAppPause() {
-        stopServer()
+        // Keep the studio running when the phone screen turns off; auto-stops after 5 min idle.
+        server?.markPhoneForeground(false)
         super.onAppPause()
     }
 
     fun startServer() {
         viewModelScope.launch(Dispatchers.IO) {
             _errorText.value = null
+            _autoStopped.value = false
             server?.stop()
             val candidate = WifiGospelStudioServer(
                 repository = repository,
                 filesDir = filesDir,
                 onActivity = { msg ->
                     _activityLog.value = (listOf(msg) + _activityLog.value).take(10)
+                },
+                onIdleTimeout = {
+                    server = null
+                    _serverUrl.value = null
+                    _autoStopped.value = true
                 },
             )
             val result = candidate.start()
@@ -106,6 +121,7 @@ class DesktopStudioViewModel(
         server?.stop()
         server = null
         _serverUrl.value = null
+        _autoStopped.value = false
     }
 
     override fun onCleared() {
@@ -164,6 +180,7 @@ class DesktopStudioScreen(
         val serverUrl by viewModel.serverUrl.collectAsState()
         val errorText by viewModel.errorText.collectAsState()
         val activityLog by viewModel.activityLog.collectAsState()
+        val autoStopped by viewModel.autoStopped.collectAsState()
         val scrollState = rememberScrollState()
 
         LightTheme(colors = themeColors) {
@@ -227,7 +244,7 @@ class DesktopStudioScreen(
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 LightText(
-                                    text = "1. Connect your computer to the same Wi-Fi.\n2. Open the address above in Chrome, Safari, or any browser.\n3. Read scriptures, compare KJV & JST side by side, search offline, underline phrases, and type study notes — everything syncs live to your Light Phone.\n4. Keep this screen open while studying.",
+                                    text = "1. Connect your computer to the same Wi-Fi.\n2. Open the address above in Chrome, Safari, or any browser.\n3. Read scriptures, compare KJV & JST side by side, search offline, underline phrases, and type study notes — everything syncs live to your Light Phone.\n4. You can turn off the phone screen to save battery. Studio turns off automatically after 5 min of inactivity.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -237,12 +254,16 @@ class DesktopStudioScreen(
                                 }
                             } else {
                                 LightText(
-                                    text = "Studio Paused",
+                                    text = if (autoStopped) "Studio Auto-Stopped" else "Studio Paused",
                                     variant = LightTextVariant.Subheading,
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 LightText(
-                                    text = errorText ?: "Start the local Wi-Fi server to study scriptures and write notes from your computer browser.",
+                                    text = errorText ?: if (autoStopped) {
+                                        "Turned off automatically after 5 minutes of inactivity to save battery."
+                                    } else {
+                                        "Start the local Wi-Fi server to study scriptures and write notes from your computer browser."
+                                    },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )

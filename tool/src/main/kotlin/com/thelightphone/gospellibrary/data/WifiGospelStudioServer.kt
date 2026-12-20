@@ -1,5 +1,6 @@
 package com.thelightphone.gospellibrary.data
 
+import android.graphics.fonts.SystemFonts
 import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.model.BibleTranslation
@@ -13,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -29,6 +31,7 @@ import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Serializable
 private data class StudioVolumeDto(
@@ -204,27 +207,46 @@ private data class ToggleHighlightRequest(
     val verseNumber: Int,
 )
 
+data class StudioFontFace(
+    val index: Int,
+    val file: File,
+    val weight: Int,
+    val italic: Boolean,
+    val mimeType: String,
+    val formatHint: String,
+)
+
 /**
  * Local Wi-Fi HTTP server powering the **Gospel Library Desktop Study Studio**.
  *
  * Lets Light Phone users open a clean, full-screen browser workspace on any computer on the same
  * Wi-Fi network to read scriptures & talks (with KJV/JST side-by-side comparison and split-pane
  * cross-referencing), search offline, underline exact words, write full keyboard study notes,
- * manage bookmarks/highlights, and export full study backups — all synced live to the phone's Room DB.
+ * manage bookmarks, and export full study backups — all synced live to the phone's Room DB.
  */
 class WifiGospelStudioServer(
     private val repository: GospelRepository?,
     private val filesDir: File,
     private val onActivity: (String) -> Unit = {},
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val onIdleTimeout: () -> Unit = {},
+    private val fontFacesProvider: () -> List<StudioFontFace> = { discoverLightSystemFonts() },
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
+    private val fontFaces: List<StudioFontFace> by lazy { fontFacesProvider() }
+
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
+    private var idleWatchdogJob: Job? = null
+    private val idleTriggered = AtomicBoolean(false)
+
+    @Volatile
+    private var lastActivityMs: Long = System.currentTimeMillis()
 
     val isRunning: Boolean
         get() = serverSocket != null && !(serverSocket?.isClosed ?: true)
@@ -232,11 +254,23 @@ class WifiGospelStudioServer(
     var boundPort: Int = 0
         private set
 
+    fun touchActivity() {
+        lastActivityMs = System.currentTimeMillis()
+    }
+
+    fun markPhoneForeground(inForeground: Boolean) {
+        if (!inForeground || isRunning) {
+            touchActivity()
+        }
+    }
+
     fun start(preferredPorts: List<Int> = listOf(8080, 8765, 8888, 0)): Result<String> = runCatching {
         stop()
         val socket = bindFirstAvailablePort(preferredPorts)
         serverSocket = socket
         boundPort = socket.localPort
+        idleTriggered.set(false)
+        touchActivity()
 
         val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = serverScope
@@ -251,13 +285,40 @@ class WifiGospelStudioServer(
             }
         }
 
+        if (idleTimeoutMs > 0L) {
+            idleWatchdogJob = serverScope.launch {
+                val checkIntervalMs = minOf(15_000L, (idleTimeoutMs / 4L).coerceAtLeast(40L))
+                while (isActive && !socket.isClosed) {
+                    delay(checkIntervalMs)
+                    if (System.currentTimeMillis() - lastActivityMs >= idleTimeoutMs) {
+                        if (idleTriggered.compareAndSet(false, true)) {
+                            onActivity("Auto-stopped after inactivity")
+                            runCatching { serverSocket?.close() }
+                            serverSocket = null
+                            boundPort = 0
+                            acceptJob?.cancel()
+                            acceptJob = null
+                            onIdleTimeout()
+                            val oldScope = scope
+                            scope = null
+                            oldScope?.cancel()
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
         val ip = findLocalIpv4Address() ?: "127.0.0.1"
         "http://$ip:$boundPort"
     }
 
     fun stop() {
+        idleTriggered.set(true)
         runCatching { serverSocket?.close() }
         serverSocket = null
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = null
         acceptJob?.cancel()
         acceptJob = null
         scope?.cancel()
@@ -284,6 +345,7 @@ class WifiGospelStudioServer(
             val output = client.getOutputStream()
 
             val requestLine = readAsciiLine(input) ?: return
+            touchActivity()
             val parts = requestLine.split(' ')
             if (parts.size < 2) return
             val method = parts[0].uppercase(Locale.US)
@@ -305,6 +367,18 @@ class WifiGospelStudioServer(
 
             if (method == "GET" && (path == "/" || path == "/index.html")) {
                 sendResponse(output, 200, "text/html; charset=utf-8", STUDIO_HTML.toByteArray(Charsets.UTF_8))
+                return
+            }
+            if ((method == "GET" || method == "POST") && path == "/api/ping") {
+                sendJson(output, 200, """{"ok":true}""")
+                return
+            }
+            if (method == "GET" && path == "/api/fonts.css") {
+                handleFontsCss(output)
+                return
+            }
+            if (method == "GET" && path == "/api/font") {
+                handleFontFile(output, query)
                 return
             }
             val repo = repository
@@ -760,11 +834,64 @@ class WifiGospelStudioServer(
         return String(bytes, 0, offset, Charsets.UTF_8)
     }
 
+    private fun handleFontsCss(output: OutputStream) {
+        val css = buildString {
+            if (fontFaces.isEmpty()) {
+                append("/* Light system Akkurat font not present on this device */\n")
+            } else {
+                for (face in fontFaces) {
+                    val styleStr = if (face.italic) "italic" else "normal"
+                    append("@font-face {\n")
+                    append("  font-family: 'LightAkkurat';\n")
+                    append("  src: url('/api/font?i=${face.index}') format('${face.formatHint}');\n")
+                    append("  font-weight: ${face.weight};\n")
+                    append("  font-style: $styleStr;\n")
+                    append("  font-display: swap;\n")
+                    append("}\n")
+                }
+            }
+        }
+        sendResponse(
+            output = output,
+            status = 200,
+            contentType = "text/css; charset=utf-8",
+            body = css.toByteArray(Charsets.UTF_8),
+            cacheControl = "public, max-age=3600",
+        )
+    }
+
+    private fun handleFontFile(output: OutputStream, query: String) {
+        val idx = parseQueryParam(query, "i")?.toIntOrNull()
+        val face = idx?.let { i -> fontFaces.firstOrNull { it.index == i } }
+        if (face == null || !face.file.exists() || !face.file.canRead()) {
+            sendResponse(output, 404, "text/plain; charset=utf-8", "Font not found".toByteArray(Charsets.UTF_8))
+            return
+        }
+        val bytes = runCatching { face.file.readBytes() }.getOrNull()
+        if (bytes == null) {
+            sendResponse(output, 404, "text/plain; charset=utf-8", "Font unreadable".toByteArray(Charsets.UTF_8))
+            return
+        }
+        sendResponse(
+            output = output,
+            status = 200,
+            contentType = face.mimeType,
+            body = bytes,
+            cacheControl = "public, max-age=86400",
+        )
+    }
+
     private fun sendJson(output: OutputStream, status: Int, body: String) {
         sendResponse(output, status, "application/json; charset=utf-8", body.toByteArray(Charsets.UTF_8))
     }
 
-    private fun sendResponse(output: OutputStream, status: Int, contentType: String, body: ByteArray) {
+    private fun sendResponse(
+        output: OutputStream,
+        status: Int,
+        contentType: String,
+        body: ByteArray,
+        cacheControl: String = "no-store",
+    ) {
         val reason = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
@@ -775,7 +902,7 @@ class WifiGospelStudioServer(
             append("HTTP/1.1 $status $reason\r\n")
             append("Content-Type: $contentType\r\n")
             append("Content-Length: ${body.size}\r\n")
-            append("Cache-Control: no-store\r\n")
+            append("Cache-Control: $cacheControl\r\n")
             append("Connection: close\r\n\r\n")
         }
         output.write(header.toByteArray(Charsets.US_ASCII))
@@ -808,6 +935,41 @@ class WifiGospelStudioServer(
     }
 
     companion object {
+        const val DEFAULT_IDLE_TIMEOUT_MS: Long = 5L * 60L * 1000L
+
+        fun discoverLightSystemFonts(): List<StudioFontFace> {
+            return runCatching {
+                val seen = HashSet<Pair<Int, Boolean>>()
+                SystemFonts.getAvailableFonts()
+                    .filter { it.file?.name?.contains("Akkurat", ignoreCase = true) == true }
+                    .sortedWith(compareBy({ it.style.weight }, { it.style.slant }))
+                    .mapNotNull { font ->
+                        val file = font.file ?: return@mapNotNull null
+                        if (!file.exists() || !file.canRead()) return@mapNotNull null
+                        val weight = font.style.weight
+                        val italic = font.style.slant != 0
+                        if (!seen.add(weight to italic)) return@mapNotNull null
+                        val ext = file.extension.lowercase(Locale.US)
+                        val (mime, fmt) = when (ext) {
+                            "otf" -> "font/otf" to "opentype"
+                            "woff2" -> "font/woff2" to "woff2"
+                            else -> "font/ttf" to "truetype"
+                        }
+                        Triple(file, weight to italic, mime to fmt)
+                    }
+                    .mapIndexed { idx, (file, stylePair, typePair) ->
+                        StudioFontFace(
+                            index = idx,
+                            file = file,
+                            weight = stylePair.first,
+                            italic = stylePair.second,
+                            mimeType = typePair.first,
+                            formatHint = typePair.second,
+                        )
+                    }
+            }.getOrDefault(emptyList())
+        }
+
         fun findLocalIpv4Address(): String? {
             val candidates = mutableListOf<Pair<Int, String>>()
             val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
@@ -834,11 +996,12 @@ class WifiGospelStudioServer(
 
         private val STUDIO_HTML: String = """
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Gospel Library — Light Desktop Study Studio</title>
+<link rel="stylesheet" href="/api/fonts.css">
 <style>
   :root {
     --bg: #f8f7f4;
@@ -849,11 +1012,13 @@ class WifiGospelStudioServer(
     --border: #dfdcd4;
     --accent: #111111;
     --accent-fg: #ffffff;
-    --hl: rgba(212, 175, 55, 0.22);
     --ul: #111111;
-    --ul-bg: rgba(17, 17, 17, 0.07);
+    --ul-bg: rgba(17, 17, 17, 0.08);
+    --ul-bg-hover: rgba(17, 17, 17, 0.16);
     --reader-size: 19px;
-    --reader-font: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    --font-ui: "LightAkkurat", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --reader-font: var(--font-ui);
+    --serif-font: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
   }
   [data-theme="dark"] {
     --bg: #0e0e0e;
@@ -864,12 +1029,12 @@ class WifiGospelStudioServer(
     --border: #2c2c2c;
     --accent: #f2f1ed;
     --accent-fg: #111111;
-    --hl: rgba(242, 211, 107, 0.18);
     --ul: #f2f1ed;
-    --ul-bg: rgba(242, 241, 237, 0.11);
+    --ul-bg: rgba(242, 241, 237, 0.12);
+    --ul-bg-hover: rgba(242, 241, 237, 0.22);
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  html, body { height: 100%; margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--font-ui); -webkit-font-smoothing: antialiased; }
   button, input, textarea, select { font-family: inherit; color: inherit; }
   button { cursor: pointer; }
 
@@ -974,21 +1139,19 @@ class WifiGospelStudioServer(
 
   .reader-scroll { flex: 1; overflow-y: auto; padding: 34px 28px 96px; }
   .reader-col { max-width: 680px; margin: 0 auto; font-family: var(--reader-font); font-size: var(--reader-size); line-height: 1.72; }
-  .reader-col.sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  .reader-col.serif { font-family: var(--serif-font); }
 
   .verse {
     padding: 4px 8px; margin: 0 -8px 6px; border-radius: 6px; transition: background .12s;
     position: relative;
   }
-  .verse.heading { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 0.78em; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-muted); margin-top: 18px; margin-bottom: 8px; }
-  .verse.highlighted { background: var(--hl); }
+  .verse.heading { font-family: var(--font-ui); font-size: 0.78em; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-muted); margin-top: 18px; margin-bottom: 8px; }
   .verse.para-break { margin-top: 22px; }
   .vnum {
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+    font-family: var(--font-ui);
     font-size: 0.68em; font-weight: 600; color: var(--ink-muted); vertical-align: super;
-    margin-right: 6px; user-select: none; cursor: pointer; padding: 1px 3px; border-radius: 3px;
+    margin-right: 6px; user-select: none; padding: 1px 2px;
   }
-  .vnum:hover { background: var(--surface-2); color: var(--ink); }
   .vtext { user-select: text; }
 
   /* Paragraph mode inline flow */
@@ -1001,7 +1164,7 @@ class WifiGospelStudioServer(
     text-decoration-color: var(--ul); background: var(--ul-bg); border-radius: 2px;
     cursor: pointer; padding: 0 1px;
   }
-  .ul-span:hover { background: var(--hl); }
+  .ul-span:hover { background: var(--ul-bg-hover); }
 
   .chapter-nav {
     max-width: 680px; margin: 42px auto 0; padding-top: 22px; border-top: 1px solid var(--border);
@@ -1085,7 +1248,7 @@ class WifiGospelStudioServer(
       <div class="brand-dot"></div>
       <div class="brand-title">Gospel Library</div>
       <div class="brand-sub">Desktop Study Studio</div>
-      <span class="sync-pill"><span class="sync-led"></span>Live on Light Phone</span>
+      <span class="sync-pill" id="syncPill"><span class="sync-led" id="syncLed"></span><span id="syncText">Live on Light Phone</span></span>
     </div>
     <div class="toolbar">
       <select id="trSelect" class="select" title="Bible Translation" style="display:none"></select>
@@ -1093,8 +1256,8 @@ class WifiGospelStudioServer(
       <button id="btnPara" class="btn" title="Toggle 1830 Paragraph Mode vs Verse Mode">Paragraphs</button>
       <button id="btnFontDec" class="btn sm" title="Smaller text">A−</button>
       <button id="btnFontInc" class="btn sm" title="Larger text">A+</button>
-      <button id="btnSerif" class="btn sm" title="Toggle Serif / Sans">Serif</button>
-      <button id="btnTheme" class="btn sm" title="Toggle Light / Dark">Dark</button>
+      <button id="btnSerif" class="btn sm" title="Toggle Light Font / Serif">Font: Light</button>
+      <button id="btnTheme" class="btn sm" title="Toggle Dark / Light">Light</button>
       <a class="btn" href="/api/backup/export" style="text-decoration:none">Export ZIP</a>
     </div>
   </header>
@@ -1162,7 +1325,6 @@ class WifiGospelStudioServer(
 <div id="selPop" class="sel-pop">
   <button id="popNote">Underline &amp; Note</button>
   <button id="popUnderline">Underline</button>
-  <button id="popHighlight">Highlight Verse</button>
   <button id="popCopy">Copy</button>
 </div>
 <div id="toast" class="toast"></div>
@@ -1189,13 +1351,21 @@ const state = {
   composer: null, // { id, contentId, bookTitle, chapterTitle, anchorsEncoded, quotedText, noteText }
   activeNoteId: null,
   paraMode: false,
-  sansFont: false,
+  serifFont: false,
   fontSize: 19,
-  theme: 'light',
+  theme: 'dark',
   pendingSelection: null,
 };
 
 const $ = id => document.getElementById(id);
+
+function setSyncStatus(connected) {
+  const led = $('syncLed');
+  const txt = $('syncText');
+  if (!led || !txt) return;
+  led.style.background = connected ? '#2e9d5b' : '#b5523b';
+  txt.textContent = connected ? 'Live on Light Phone' : 'Paused on Phone (tap Start)';
+}
 
 function esc(s) {
   return (s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1215,9 +1385,15 @@ function fmtDate(ms) {
 }
 
 async function api(url, opts) {
-  const res = await fetch(url, opts);
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  try {
+    const res = await fetch(url, opts);
+    if (!res.ok) throw new Error(await res.text());
+    setSyncStatus(true);
+    return res.json();
+  } catch (e) {
+    setSyncStatus(false);
+    throw e;
+  }
 }
 
 async function boot() {
@@ -1234,10 +1410,10 @@ async function boot() {
     populateTranslationSelects();
     renderRail();
     const initialId = ov.lastReadId || (ov.studyScreens[0] && ov.studyScreens[0].contentId) || 'scripture/bofm/1-ne/1';
-    await openChapter(initialId, false);
+    await openChapter(initialId, false, { preserveScroll: false });
   } catch (e) {
     $('mainTitle').textContent = 'Connection Lost';
-    $('mainContent').innerHTML = '<div class="empty-state">Make sure Gospel Library Desktop Study Studio is still open on your Light Phone.</div>';
+    $('mainContent').innerHTML = '<div class="empty-state">Make sure Gospel Library Desktop Study Studio is active on your Light Phone.</div>';
   }
 }
 
@@ -1250,22 +1426,31 @@ function populateTranslationSelects() {
   });
 }
 
-async function openChapter(contentId, inSplit) {
+async function openChapter(contentId, inSplit, opts) {
+  const o = opts || {};
   const tr = inSplit ? state.splitTranslationId : state.translationId;
+  const sameChapter = inSplit
+    ? !!(state.splitChapter && state.splitChapter.id === contentId)
+    : !!(state.chapter && state.chapter.id === contentId);
+  const preserveScroll = o.preserveScroll != null ? o.preserveScroll : sameChapter;
+  const scrollEl = inSplit ? $('splitScroll') : $('mainScroll');
+  const savedScroll = preserveScroll ? scrollEl.scrollTop : 0;
+
   const ch = await api('/api/chapter?id=' + encodeURIComponent(contentId) + '&translation=' + encodeURIComponent(tr));
   if (inSplit) {
     state.splitChapter = ch;
     state.splitOpen = true;
     $('paneSplit').style.display = 'flex';
     $('btnSplit').classList.add('active');
-    renderPane(ch, true);
+    renderPane(ch, true, preserveScroll ? savedScroll : 0);
   } else {
     state.chapter = ch;
-    state.composer = null;
-    state.activeNoteId = null;
-    renderPane(ch, false);
+    if (!sameChapter && !o.keepComposer) {
+      state.composer = null;
+      state.activeNoteId = null;
+    }
+    renderPane(ch, false, preserveScroll ? savedScroll : 0);
     renderNotebook();
-    $('mainScroll').scrollTop = 0;
   }
   if (state.activeTab === 'library') renderRail();
 }
@@ -1293,14 +1478,16 @@ function renderVerseWithAnchors(text, verseIndex, notes) {
   return out;
 }
 
-function renderPane(ch, isSplit) {
+function renderPane(ch, isSplit, restoreScrollTop) {
   const titleEl = isSplit ? $('splitTitle') : $('mainTitle');
   const subEl = isSplit ? $('splitSub') : $('mainSub');
   const colEl = isSplit ? $('splitContent') : $('mainContent');
+  const scrollEl = isSplit ? $('splitScroll') : $('mainScroll');
+  const targetScroll = restoreScrollTop != null ? restoreScrollTop : scrollEl.scrollTop;
 
   titleEl.textContent = ch.title;
   subEl.textContent = ch.subtitle || '';
-  colEl.className = 'reader-col' + (state.paraMode ? ' para-mode' : '') + (state.sansFont ? ' sans' : '');
+  colEl.className = 'reader-col' + (state.paraMode ? ' para-mode' : '') + (state.serifFont ? ' serif' : '');
 
   if (!isSplit) {
     $('trSelect').style.display = ch.isBible ? 'inline-block' : 'none';
@@ -1320,9 +1507,8 @@ function renderPane(ch, isSplit) {
   ch.verses.forEach(v => {
     const cls = ['verse'];
     if (v.isHeading) cls.push('heading');
-    if (v.highlighted) cls.push('highlighted');
     if (v.paragraphBreakBefore) cls.push('para-break');
-    const numHtml = v.number != null ? '<span class="vnum" data-vnum="' + v.number + '" title="Click verse number to highlight">' + v.number + '</span>' : '';
+    const numHtml = v.number != null ? '<span class="vnum" data-vnum="' + v.number + '">' + v.number + '</span>' : '';
     const bodyHtml = renderVerseWithAnchors(v.text, v.index, ch.notes || []);
     html += '<div class="' + cls.join(' ') + '" data-pidx="' + v.index + '" data-vnum="' + (v.number != null ? v.number : '') + '">'
       + numHtml + '<span class="vtext">' + bodyHtml + '</span></div>';
@@ -1335,10 +1521,12 @@ function renderPane(ch, isSplit) {
     html += '</div>';
   }
   colEl.innerHTML = html;
+  scrollEl.scrollTop = targetScroll;
+  requestAnimationFrame(() => { scrollEl.scrollTop = targetScroll; });
 
   if (!isSplit) {
-    if ($('navPrevFoot')) $('navPrevFoot').onclick = () => openChapter(ch.prevId, false);
-    if ($('navNextFoot')) $('navNextFoot').onclick = () => openChapter(ch.nextId, false);
+    if ($('navPrevFoot')) $('navPrevFoot').onclick = () => openChapter(ch.prevId, false, { preserveScroll: false });
+    if ($('navNextFoot')) $('navNextFoot').onclick = () => openChapter(ch.nextId, false, { preserveScroll: false });
   }
 
   colEl.querySelectorAll('.ul-span').forEach(sp => {
@@ -1349,20 +1537,6 @@ function renderPane(ch, isSplit) {
       renderNotebook();
       const card = document.querySelector('.note-card[data-id="' + nid + '"]');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    };
-  });
-
-  colEl.querySelectorAll('.vnum').forEach(vn => {
-    vn.onclick = async e => {
-      e.stopPropagation();
-      const num = Number(vn.dataset.vnum);
-      if (!num) return;
-      const r = await api('/api/highlight/toggle', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contentId: ch.id, verseNumber: num }),
-      });
-      toast(r.highlighted ? 'Highlighted verse ' + num : 'Removed highlight');
-      await openChapter(ch.id, isSplit);
     };
   });
 }
@@ -1550,7 +1724,7 @@ function renderRail() {
       state.allBookmarks = await api('/api/bookmarks');
       toast('Bookmark removed');
       renderRail();
-      if (state.chapter) await openChapter(state.chapter.id, false);
+      if (state.chapter) await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
     });
     body.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openChapter(el.dataset.open, false));
   }
@@ -1558,6 +1732,7 @@ function renderRail() {
 
 function renderNotebook() {
   const body = $('nbBody');
+  const prevNbScroll = body.scrollTop;
   const ch = state.chapter;
   $('nbHeading').textContent = ch ? ('Notes · ' + ch.title + ' (' + (ch.notes ? ch.notes.length : 0) + ')') : 'Study Notes';
   let html = '';
@@ -1587,6 +1762,7 @@ function renderNotebook() {
     });
   }
   body.innerHTML = html;
+  body.scrollTop = state.composer ? 0 : prevNbScroll;
 
   if ($('noteEditor')) {
     const ed = $('noteEditor');
@@ -1614,7 +1790,7 @@ function renderNotebook() {
     await api('/api/notes/delete?id=' + nid, { method: 'POST' });
     state.allNotes = await api('/api/notes');
     toast('Note deleted');
-    await openChapter(ch.id, false);
+    await openChapter(ch.id, false, { preserveScroll: true, keepComposer: true });
   });
 }
 
@@ -1638,7 +1814,7 @@ async function saveComposerNote() {
   state.composer = null;
   state.allNotes = await api('/api/notes');
   toast('Saved to Light Phone');
-  await openChapter(state.chapter.id, false);
+  await openChapter(state.chapter.id, false, { preserveScroll: true });
 }
 
 // Selection handling for exact word anchoring matching Light Phone WordNoteUtils
@@ -1690,7 +1866,6 @@ document.addEventListener('mouseup', () => {
       pop.style.left = Math.max(120, Math.min(window.innerWidth - 120, info.x)) + 'px';
       pop.style.top = Math.max(64, info.y) + 'px';
       pop.style.display = 'flex';
-      $('popHighlight').style.display = info.vnum ? 'inline-block' : 'none';
     } else {
       pop.style.display = 'none';
     }
@@ -1723,20 +1898,7 @@ $('popUnderline').onclick = async () => {
   });
   state.allNotes = await api('/api/notes');
   toast('Underlined on Light Phone');
-  await openChapter(state.chapter.id, false);
-};
-
-$('popHighlight').onclick = async () => {
-  const s = state.pendingSelection;
-  $('selPop').style.display = 'none';
-  if (!s || !s.vnum || !state.chapter) return;
-  window.getSelection().removeAllRanges();
-  const r = await api('/api/highlight/toggle', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contentId: state.chapter.id, verseNumber: s.vnum }),
-  });
-  toast(r.highlighted ? 'Highlighted verse ' + s.vnum : 'Removed highlight');
-  await openChapter(state.chapter.id, false);
+  await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
 };
 
 $('popCopy').onclick = () => {
@@ -1758,12 +1920,12 @@ document.querySelectorAll('.rail-tab').forEach(btn => btn.onclick = () => {
 
 $('trSelect').onchange = e => {
   state.translationId = e.target.value;
-  if (state.chapter) openChapter(state.chapter.id, false);
+  if (state.chapter) openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
 };
 
 $('splitTrSelect').onchange = e => {
   state.splitTranslationId = e.target.value;
-  if (state.splitChapter) openChapter(state.splitChapter.id, true);
+  if (state.splitChapter) openChapter(state.splitChapter.id, true, { preserveScroll: true });
 };
 
 $('btnCompareJst').onclick = () => {
@@ -1800,8 +1962,8 @@ $('btnPara').onclick = () => {
 };
 
 $('btnSerif').onclick = () => {
-  state.sansFont = !state.sansFont;
-  $('btnSerif').textContent = state.sansFont ? 'Sans' : 'Serif';
+  state.serifFont = !state.serifFont;
+  $('btnSerif').textContent = state.serifFont ? 'Font: Serif' : 'Font: Light';
   if (state.chapter) renderPane(state.chapter, false);
   if (state.splitChapter && state.splitOpen) renderPane(state.splitChapter, true);
 };
@@ -1816,9 +1978,9 @@ $('btnFontDec').onclick = () => {
 };
 
 $('btnTheme').onclick = () => {
-  state.theme = state.theme === 'light' ? 'dark' : 'light';
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', state.theme);
-  $('btnTheme').textContent = state.theme === 'light' ? 'Dark' : 'Light';
+  $('btnTheme').textContent = state.theme === 'dark' ? 'Light' : 'Dark';
 };
 
 $('btnBookmark').onclick = async () => {
@@ -1829,12 +1991,12 @@ $('btnBookmark').onclick = async () => {
   });
   state.allBookmarks = await api('/api/bookmarks');
   toast(r.bookmarked ? 'Bookmarked on Light Phone' : 'Bookmark removed');
-  await openChapter(state.chapter.id, false);
+  await openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
   if (state.activeTab === 'bookmarks') renderRail();
 };
 
-$('btnPrev').onclick = () => { if (state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false); };
-$('btnNext').onclick = () => { if (state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false); };
+$('btnPrev').onclick = () => { if (state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false }); };
+$('btnNext').onclick = () => { if (state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false }); };
 
 $('btnNewNote').onclick = () => {
   if (!state.chapter) return;
@@ -1847,9 +2009,22 @@ $('btnNewNote').onclick = () => {
 
 document.addEventListener('keydown', e => {
   if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
-  if (e.key === 'ArrowLeft' && state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false);
-  if (e.key === 'ArrowRight' && state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false);
+  if (e.key === 'ArrowLeft' && state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false });
+  if (e.key === 'ArrowRight' && state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false });
 });
+
+// Keep phone server alive while user is actively reading/scrolling/typing; stay silent when idle so 5-min auto-stop saves battery
+let lastInteractionAt = Date.now();
+['pointerdown', 'keydown', 'wheel', 'scroll'].forEach(evt => {
+  document.addEventListener(evt, () => { lastInteractionAt = Date.now(); }, { passive: true, capture: true });
+});
+setInterval(() => {
+  if (Date.now() - lastInteractionAt < 60000) {
+    fetch('/api/ping', { method: 'POST' })
+      .then(r => setSyncStatus(r.ok))
+      .catch(() => setSyncStatus(false));
+  }
+}, 45000);
 
 boot();
 </script>
