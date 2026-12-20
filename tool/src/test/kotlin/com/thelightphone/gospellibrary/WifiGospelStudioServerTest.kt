@@ -71,6 +71,8 @@ class WifiGospelStudioServerTest {
             assertTrue(html.contains("btnToggleNotes"), "Studio must include Notes hide/show button")
             assertTrue(html.contains("btnHideNotes"), "Studio must include Hide button inside Notes header")
             assertTrue(html.contains("btnToggleRail"), "Studio must include Library hide/show button")
+            assertTrue(html.contains("para-group"), "Studio paragraph mode must wrap paragraphs in .para-group blocks")
+            assertFalse(html.contains("1830 Paragraph Mode"), "Paragraph mode tooltip must apply to all scriptures including Bible")
             assertTrue(html.contains("chapterCache"), "Studio must cache chapters client-side for fast navigation")
             assertTrue(html.contains("/api/overview"))
             assertTrue(html.contains("/api/chapter"))

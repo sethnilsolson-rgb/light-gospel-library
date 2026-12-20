@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.BibleTranslationService
+import com.thelightphone.gospellibrary.data.BibleParagraphBreaks
 import com.thelightphone.gospellibrary.data.Bom1830ParagraphBreaks
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.SheetMusicLoadResult
@@ -1544,7 +1545,8 @@ class ReaderScreen(
             else ParagraphModeFormatter.groupVerses(
                 verses = ch.verses,
                 type = ch.type,
-                paragraphStartVerses = Bom1830ParagraphBreaks.getParagraphStartVerses(ch.id),
+                paragraphStartVerses = Bom1830ParagraphBreaks.getParagraphStartVerses(ch.id)
+                    ?: BibleParagraphBreaks.getParagraphStartVerses(ch.id),
             )
         }
         val dictScope = remember(chapter?.id, chapter?.title) {

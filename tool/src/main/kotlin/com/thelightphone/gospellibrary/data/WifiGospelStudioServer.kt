@@ -10,6 +10,7 @@ import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
 import com.thelightphone.gospellibrary.model.EnglishDictionaryPack
 import com.thelightphone.gospellibrary.model.GospelLanguage
 import com.thelightphone.gospellibrary.model.HymnBook
+import com.thelightphone.gospellibrary.model.ParagraphModeFormatter
 import com.thelightphone.gospellibrary.model.WordNoteUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -744,10 +745,16 @@ class WifiGospelStudioServer(
         val isBookmarked = repository.getBookmarksForContentSync(chapter.id).isNotEmpty()
         val chapterNotes = repository.getNotesForContentSync(chapter.id).map { it.toDto() }
 
-        val breakVerses: Set<Int> = if (chapter.id.startsWith("scripture/bofm/")) {
-            Bom1830ParagraphBreaks.getParagraphStartVerses(chapter.id).orEmpty()
-        } else {
-            emptySet()
+        val breakVerses: Set<Int> = when {
+            chapter.id.startsWith("scripture/bofm/") ->
+                Bom1830ParagraphBreaks.getParagraphStartVerses(chapter.id).orEmpty()
+            BibleTranslationService.isBibleContentId(chapter.id) ->
+                BibleParagraphBreaks.getParagraphStartVerses(chapter.id).orEmpty()
+            chapter.type == ContentType.SCRIPTURE ->
+                ParagraphModeFormatter.groupVerses(chapter.verses, chapter.type)
+                    .mapNotNull { it.segments.firstOrNull()?.verseNumber }
+                    .toSet()
+            else -> emptySet()
         }
 
         val verses = chapter.verses.mapIndexed { idx, v ->
@@ -1564,7 +1571,7 @@ class WifiGospelStudioServer(
     position: relative;
   }
   .verse.heading { font-family: var(--font-ui); font-size: 0.78em; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-muted); margin-top: 18px; margin-bottom: 8px; }
-  .verse.para-break { margin-top: 22px; }
+  .verse.para-break { margin-top: 18px; }
   .vnum {
     font-family: var(--font-ui);
     font-size: 0.68em; font-weight: 600; color: var(--ink-muted); vertical-align: super;
@@ -1572,10 +1579,11 @@ class WifiGospelStudioServer(
   }
   .vtext { user-select: text; }
 
-  /* Paragraph mode inline flow */
-  .reader-col.para-mode .verse:not(.heading) { display: inline; padding: 2px 0; margin: 0; }
-  .reader-col.para-mode .verse.para-break { display: block; margin-top: 18px; }
-  .reader-col.para-mode .verse:not(.heading)::after { content: " "; }
+  /* Paragraph mode inline flow inside real paragraph blocks */
+  .para-group { margin: 0; padding: 0; }
+  .reader-col.para-mode .para-group { display: block; margin: 0 0 18px 0; }
+  .reader-col.para-mode .para-group .verse { display: inline; padding: 2px 0; margin: 0; }
+  .reader-col.para-mode .para-group .verse::after { content: " "; }
 
   .ul-span {
     text-decoration: underline; text-decoration-thickness: 1.8px; text-underline-offset: 3px;
@@ -1699,7 +1707,7 @@ class WifiGospelStudioServer(
       <button id="btnToggleRail" class="btn sm active" title="Show or hide Library sidebar (shortcut: [)">Library</button>
       <select id="trSelect" class="select" title="Bible Translation (or download more to your Light Phone)" style="display:none"></select>
       <button id="btnSplit" class="btn" title="Compare Bible translations or cross-reference two chapters side by side">Split View</button>
-      <button id="btnPara" class="btn" title="Toggle 1830 Paragraph Mode vs Verse Mode">Paragraphs</button>
+      <button id="btnPara" class="btn" title="Toggle Paragraph Mode vs Verse Mode">Paragraphs</button>
       <button id="btnFontDec" class="btn sm" title="Smaller text">A−</button>
       <button id="btnFontInc" class="btn sm" title="Larger text">A+</button>
       <button id="btnSerif" class="btn sm" title="Toggle Light Font / Serif">Font: Light</button>
@@ -2100,15 +2108,27 @@ function renderPane(ch, isSplit, restoreScrollTop) {
   }
 
   let html = '';
+  let inParaGroup = false;
   ch.verses.forEach(v => {
-    const cls = ['verse'];
-    if (v.isHeading) cls.push('heading');
-    if (v.paragraphBreakBefore) cls.push('para-break');
     const numHtml = v.number != null ? '<span class="vnum" data-vnum="' + v.number + '">' + v.number + '</span>' : '';
     const bodyHtml = renderVerseWithAnchors(v.text, v.index, ch.notes || []);
+    if (v.isHeading) {
+      if (inParaGroup) { html += '</div>'; inParaGroup = false; }
+      html += '<div class="verse heading" data-pidx="' + v.index + '" data-vnum="">'
+        + numHtml + '<span class="vtext">' + bodyHtml + '</span></div>';
+      return;
+    }
+    if (!inParaGroup || v.paragraphBreakBefore) {
+      if (inParaGroup) html += '</div>';
+      html += '<div class="para-group">';
+      inParaGroup = true;
+    }
+    const cls = ['verse'];
+    if (v.paragraphBreakBefore) cls.push('para-break');
     html += '<div class="' + cls.join(' ') + '" data-pidx="' + v.index + '" data-vnum="' + (v.number != null ? v.number : '') + '">'
       + numHtml + '<span class="vtext">' + bodyHtml + '</span></div>';
   });
+  if (inParaGroup) html += '</div>';
 
   if (!isSplit) {
     html += '<div class="chapter-nav">';

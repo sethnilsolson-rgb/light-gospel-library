@@ -2,12 +2,14 @@ package com.thelightphone.gospellibrary
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
+import com.thelightphone.gospellibrary.data.BibleParagraphBreaks
 import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.Bom1830ParagraphBreaks
 import com.thelightphone.gospellibrary.data.GospelBackupMirrorStatus
 import com.thelightphone.gospellibrary.data.GospelStudyBackup
 import com.thelightphone.gospellibrary.data.GospelStudyImportResult
 import com.thelightphone.gospellibrary.data.LanguageDictionaryService
+import com.thelightphone.gospellibrary.data.StandardWorksData
 import com.thelightphone.toolmanager.ClientLeafNode
 import com.thelightphone.toolmanager.FileBrowserSpec
 import com.thelightphone.toolmanager.JobSpec
@@ -638,5 +640,85 @@ class ParagraphAndDictionaryBackupTest {
             GospelStudyImportResult(bookmarksAdded = 2, filesProcessed = 1)
         assertTrue(combined.hasChanges)
         assertEquals("Restored 1 note, 2 bookmarks", combined.summaryText())
+    }
+
+    @Test
+    fun `bible paragraph breaks asset covers all 66 books 1189 chapters and groups OT and NT cleanly`() {
+        val assetCandidates = listOf(
+            File("src/main/assets/scriptures/bible-paragraphs.txt"),
+            File("tool/src/main/assets/scriptures/bible-paragraphs.txt"),
+        )
+        val assetFile = assetCandidates.firstOrNull { it.exists() }
+        assertNotNull("bible-paragraphs.txt asset must exist", assetFile)
+        assetFile!!.inputStream().use { BibleParagraphBreaks.loadFromStream(it) }
+
+        assertEquals(1_189, BibleParagraphBreaks.chapterCount())
+
+        // Every single OT & NT chapter in StandardWorksData must resolve to real paragraph breaks
+        var verifiedChapters = 0
+        for (vol in listOf("ot", "nt")) {
+            for (book in StandardWorksData.getBooksForVolume(vol)) {
+                for (ch in 1..book.chapterCount) {
+                    val contentId = "scripture/$vol/${book.id}/$ch"
+                    val breaks = BibleParagraphBreaks.getParagraphStartVerses(contentId)
+                    assertNotNull("Missing paragraph breaks for $contentId", breaks)
+                    assertTrue("Empty paragraph breaks for $contentId", breaks!!.isNotEmpty())
+                    verifiedChapters++
+                }
+            }
+        }
+        assertEquals(1_189, verifiedChapters)
+
+        // Genesis 1 (OT)
+        val gen1 = BibleParagraphBreaks.getParagraphStartVerses("scripture/ot/gen/1")
+        assertNotNull(gen1)
+        assertTrue(1 in gen1!!)
+        assertTrue(3 in gen1)
+        assertTrue(gen1.size >= 8)
+
+        // Psalm 23 (OT poetry stanzas — StandardWorksData slug is "ps")
+        val ps23 = BibleParagraphBreaks.getParagraphStartVerses("scripture/ot/ps/23")
+        assertNotNull(ps23)
+        assertTrue(1 in ps23!!)
+        assertTrue(ps23.size >= 2)
+
+        // Isaiah 53 (OT prophecy)
+        val isa53 = BibleParagraphBreaks.getParagraphStartVerses("scripture/ot/isa/53")
+        assertNotNull(isa53)
+        assertTrue(1 in isa53!!)
+        assertTrue(4 in isa53)
+
+        // Romans 8 (NT epistle)
+        val rom8 = BibleParagraphBreaks.getParagraphStartVerses("scripture/nt/rom/8")
+        assertNotNull(rom8)
+        assertEquals(setOf(1, 5, 9, 12, 15, 18, 22, 26, 28, 31, 35, 37), rom8)
+
+        // 1 Corinthians 13 (hyphenated NT book ID)
+        val cor13 = BibleParagraphBreaks.getParagraphStartVerses("scripture/nt/1-cor/13")
+        assertNotNull(cor13)
+        assertTrue(1 in cor13!!)
+        assertTrue(4 in cor13)
+        assertTrue(8 in cor13)
+
+        // Revelation 22 (last chapter of the Bible)
+        val rev22 = BibleParagraphBreaks.getParagraphStartVerses("scripture/nt/rev/22")
+        assertNotNull(rev22)
+        assertTrue(1 in rev22!!)
+
+        // Non-Bible scripture IDs return null
+        assertNull(BibleParagraphBreaks.getParagraphStartVerses("scripture/bofm/1-ne/1"))
+        assertNull(BibleParagraphBreaks.getParagraphStartVerses("scripture/dc-testament/dc/1"))
+
+        // ParagraphModeFormatter uses Bible breaks cleanly on Romans 8:1-11
+        val sampleVerses = (1..11).map { v -> ContentVerse(v, "Romans 8 verse $v text.") }
+        val grouped = ParagraphModeFormatter.groupVerses(
+            verses = sampleVerses,
+            type = ContentType.SCRIPTURE,
+            paragraphStartVerses = rom8,
+        )
+        assertEquals(3, grouped.size)
+        assertEquals(listOf(1, 2, 3, 4), grouped[0].segments.map { it.verseNumber })
+        assertEquals(listOf(5, 6, 7, 8), grouped[1].segments.map { it.verseNumber })
+        assertEquals(listOf(9, 10, 11), grouped[2].segments.map { it.verseNumber })
     }
 }

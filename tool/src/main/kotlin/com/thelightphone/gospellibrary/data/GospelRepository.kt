@@ -159,6 +159,7 @@ class GospelRepository(
         refreshDownloadedBibleTranslations()
         ioScope.launch {
             Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
+            BibleParagraphBreaks.ensureLoaded(assetStreamProvider)
             GeneralConferenceData.ensureBundledLoaded(assetStreamProvider)
             HymnsData.ensureBundledLoaded(assetStreamProvider)
             HandbookData.ensureBundledLoaded(assetStreamProvider)
@@ -177,6 +178,7 @@ class GospelRepository(
             refreshDownloadedBibleTranslations()
             ioScope.launch {
                 Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
+                BibleParagraphBreaks.ensureLoaded(assetStreamProvider)
                 ComeFollowMeData.ensureLoaded(assetStreamProvider, dir)
                 _comeFollowMeWeeks.value = ComeFollowMeData.getAllWeeks()
                 refreshDownloadedBibleTranslations()
@@ -1595,6 +1597,7 @@ class GospelRepository(
                 bibleTranslation != BibleTranslation.KJV &&
                 BibleTranslationService.isBibleContentId(contentId)
             ) {
+                BibleParagraphBreaks.ensureLoaded(assetStreamProvider)
                 val parts = contentId.split("/")
                 if (parts.size == 4) {
                     val volumeId = parts[1]
@@ -1726,6 +1729,8 @@ class GospelRepository(
                     val chapter = parts[3].toIntOrNull() ?: 1
                     if (volumeId == "bofm") {
                         Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
+                    } else if (volumeId == "ot" || volumeId == "nt") {
+                        BibleParagraphBreaks.ensureLoaded(assetStreamProvider)
                     }
                     val book = StandardWorksData.findBook(volumeId, bookId)
                     val loaded = if (book != null && assetStreamProvider != null) {
@@ -1824,6 +1829,7 @@ class GospelRepository(
                     this.assetStreamProvider = assetStreamProvider
                     ioScope.launch {
                         Bom1830ParagraphBreaks.ensureLoaded(assetStreamProvider)
+                        BibleParagraphBreaks.ensureLoaded(assetStreamProvider)
                         ensureConferenceAssetLoaded()
                         ensureHymnsLoaded()
                         ensureHandbookLoaded()
