@@ -1498,6 +1498,11 @@ class WifiGospelStudioServer(
     color: var(--ink-muted); border-bottom: 2px solid transparent; transition: color .12s;
   }
   .rail-tab.active { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+  .rail-target-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+    font-size: 11.5px; color: var(--ink-muted); flex-shrink: 0;
+  }
   .rail-body { flex: 1; overflow-y: auto; padding: 12px; }
 
   .section-label { font-size: 10.5px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-muted); margin: 14px 0 6px; }
@@ -1546,10 +1551,20 @@ class WifiGospelStudioServer(
   .pane + .pane { border-left: 1px solid var(--border); }
 
   .pane-header {
-    padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--surface);
+    padding: 12px 24px; border-top: 2px solid transparent; border-bottom: 1px solid var(--border); background: var(--surface);
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    transition: border-top-color .14s;
   }
+  .stage.split-active .pane.pane-active .pane-header { border-top-color: var(--accent); }
+  .stage.split-active .pane:not(.pane-active) .pane-header { opacity: 0.78; }
   .pane-title-wrap { min-width: 0; }
+  .pane-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .pane-badge {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+    padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);
+    color: var(--ink-muted); background: var(--bg); flex-shrink: 0;
+  }
+  .pane-badge.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
   .pane-title { font-size: 18px; font-weight: 600; letter-spacing: -0.015em; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pane-subtitle { font-size: 12.5px; color: var(--ink-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pane-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
@@ -1726,6 +1741,13 @@ class WifiGospelStudioServer(
         <button class="rail-tab" data-tab="notes">Notes</button>
         <button class="rail-tab" data-tab="bookmarks">Saved</button>
       </div>
+      <div id="railTargetBar" class="rail-target-bar" style="display:none">
+        <span>Navigating</span>
+        <div class="tr-pills">
+          <button id="btnTargetMain" class="tr-pill active" type="button" title="Navigate Left pane">Left</button>
+          <button id="btnTargetSplit" class="tr-pill" type="button" title="Navigate Right pane">Right</button>
+        </div>
+      </div>
       <div id="railBody" class="rail-body"></div>
     </aside>
     <div id="resizerRail" class="resizer" title="Drag to resize Library (double-click to reset)"></div>
@@ -1735,7 +1757,10 @@ class WifiGospelStudioServer(
       <section class="pane" id="paneMain">
         <div class="pane-header">
           <div class="pane-title-wrap">
-            <h1 id="mainTitle" class="pane-title">Loading…</h1>
+            <div class="pane-title-row">
+              <span id="mainPaneBadge" class="pane-badge active" style="display:none">Left</span>
+              <h1 id="mainTitle" class="pane-title">Loading…</h1>
+            </div>
             <div id="mainSub" class="pane-subtitle"></div>
           </div>
           <div class="pane-actions">
@@ -1756,11 +1781,16 @@ class WifiGospelStudioServer(
       <section class="pane" id="paneSplit" style="display:none">
         <div class="pane-header">
           <div class="pane-title-wrap">
-            <h1 id="splitTitle" class="pane-title">Side-by-Side Study</h1>
-            <div id="splitSub" class="pane-subtitle">Pick any chapter or translation to compare</div>
+            <div class="pane-title-row">
+              <span id="splitPaneBadge" class="pane-badge" style="display:none">Right</span>
+              <h1 id="splitTitle" class="pane-title">Side-by-Side Study</h1>
+            </div>
+            <div id="splitSub" class="pane-subtitle">Click this side to navigate it from Library, Search, or arrow keys</div>
           </div>
           <div class="pane-actions">
             <select id="splitTrSelect" class="select" style="display:none"></select>
+            <button id="btnSplitPrev" class="btn sm" disabled>← Prev</button>
+            <button id="btnSplitNext" class="btn sm" disabled>Next →</button>
             <button id="btnCloseSplit" class="btn sm">Close</button>
           </div>
         </div>
@@ -1805,6 +1835,7 @@ const state = {
   chapter: null,
   splitChapter: null,
   splitOpen: false,
+  activePane: 'main', // 'main' | 'split'
   translationId: 'kjv',
   splitTranslationId: 'jst',
   allNotes: [],
@@ -2019,6 +2050,48 @@ function prefetchNextChapter(ch, trId) {
   }, 450);
 }
 
+function isRightActive() {
+  return !!(state.splitOpen && state.activePane === 'split');
+}
+
+function resolveTargetSplit(shiftKey) {
+  if (!state.splitOpen) return !!shiftKey;
+  return shiftKey ? !isRightActive() : isRightActive();
+}
+
+function updateActivePaneUi() {
+  const splitOn = !!state.splitOpen;
+  const rightActive = isRightActive();
+  $('paneMain').classList.toggle('pane-active', splitOn && !rightActive);
+  $('paneSplit').classList.toggle('pane-active', rightActive);
+  const mainBadge = $('mainPaneBadge');
+  const splitBadge = $('splitPaneBadge');
+  if (mainBadge) {
+    mainBadge.style.display = splitOn ? 'inline-block' : 'none';
+    mainBadge.classList.toggle('active', !rightActive);
+  }
+  if (splitBadge) {
+    splitBadge.style.display = splitOn ? 'inline-block' : 'none';
+    splitBadge.classList.toggle('active', rightActive);
+  }
+  const bar = $('railTargetBar');
+  if (bar) {
+    bar.style.display = splitOn ? 'flex' : 'none';
+    $('btnTargetMain').classList.toggle('active', !rightActive);
+    $('btnTargetSplit').classList.toggle('active', rightActive);
+  }
+}
+
+function setActivePane(pane) {
+  const next = (pane === 'split' && state.splitOpen) ? 'split' : 'main';
+  const changed = state.activePane !== next;
+  state.activePane = next;
+  updateActivePaneUi();
+  if (changed && state.activeTab === 'library') {
+    renderRail();
+  }
+}
+
 async function openChapter(contentId, inSplit, opts) {
   const o = opts || {};
   const tr = inSplit ? state.splitTranslationId : state.translationId;
@@ -2037,7 +2110,9 @@ async function openChapter(contentId, inSplit, opts) {
     $('resizerSplit').style.display = 'block';
     $('stageArea').classList.add('split-active');
     $('btnSplit').classList.add('active');
+    updateActivePaneUi();
     renderPane(ch, true, preserveScroll ? savedScroll : 0);
+    prefetchNextChapter(ch, tr);
   } else {
     state.chapter = ch;
     if (!sameChapter && !o.keepComposer) {
@@ -2105,6 +2180,8 @@ function renderPane(ch, isSplit, restoreScrollTop) {
   } else {
     $('splitTrSelect').style.display = ch.isBible ? 'inline-block' : 'none';
     $('splitTrSelect').value = ch.translationId;
+    $('btnSplitPrev').disabled = !ch.prevId;
+    $('btnSplitNext').disabled = !ch.nextId;
   }
 
   let html = '';
@@ -2130,20 +2207,19 @@ function renderPane(ch, isSplit, restoreScrollTop) {
   });
   if (inParaGroup) html += '</div>';
 
-  if (!isSplit) {
-    html += '<div class="chapter-nav">';
-    html += ch.prevId ? '<button class="btn" id="navPrevFoot">← ' + esc(ch.prevLabel || 'Previous') + '</button>' : '<span></span>';
-    html += ch.nextId ? '<button class="btn" id="navNextFoot">' + esc(ch.nextLabel || 'Next') + ' →</button>' : '<span></span>';
-    html += '</div>';
-  }
+  const prevFootId = isSplit ? 'navSplitPrevFoot' : 'navPrevFoot';
+  const nextFootId = isSplit ? 'navSplitNextFoot' : 'navNextFoot';
+  html += '<div class="chapter-nav">';
+  html += ch.prevId ? '<button class="btn" id="' + prevFootId + '">← ' + esc(ch.prevLabel || 'Previous') + '</button>' : '<span></span>';
+  html += ch.nextId ? '<button class="btn" id="' + nextFootId + '">' + esc(ch.nextLabel || 'Next') + ' →</button>' : '<span></span>';
+  html += '</div>';
+
   colEl.innerHTML = html;
   scrollEl.scrollTop = targetScroll;
   requestAnimationFrame(() => { scrollEl.scrollTop = targetScroll; });
 
-  if (!isSplit) {
-    if ($('navPrevFoot')) $('navPrevFoot').onclick = () => openChapter(ch.prevId, false, { preserveScroll: false });
-    if ($('navNextFoot')) $('navNextFoot').onclick = () => openChapter(ch.nextId, false, { preserveScroll: false });
-  }
+  if ($(prevFootId)) $(prevFootId).onclick = () => openChapter(ch.prevId, isSplit, { preserveScroll: false });
+  if ($(nextFootId)) $(nextFootId).onclick = () => openChapter(ch.nextId, isSplit, { preserveScroll: false });
 
   colEl.querySelectorAll('.ul-span').forEach(sp => {
     sp.onclick = e => {
@@ -2164,11 +2240,12 @@ function renderRail() {
   if (!ov) return;
 
   if (state.activeTab === 'library') {
+    const activeCh = isRightActive() ? state.splitChapter : state.chapter;
     let html = '';
     if (ov.studyScreens && ov.studyScreens.length) {
       html += '<div class="section-label">Open on Light Phone</div>';
       ov.studyScreens.forEach(s => {
-        const active = state.chapter && state.chapter.id === s.contentId;
+        const active = activeCh && activeCh.id === s.contentId;
         html += '<button class="tree-btn' + (active ? ' active' : '') + '" data-open="' + esc(s.contentId) + '"><span>' + esc(s.title) + '</span><span class="tree-sub">' + esc(s.subtitle) + '</span></button>';
       });
     }
@@ -2186,7 +2263,7 @@ function renderRail() {
             html += '<div class="chap-grid">';
             for (let c = 1; c <= b.chapterCount; c++) {
               const cid = 'scripture/' + vol.id + '/' + b.id + '/' + c;
-              const act = state.chapter && state.chapter.id === cid;
+              const act = activeCh && activeCh.id === cid;
               html += '<button class="chap-pill' + (act ? ' active' : '') + '" data-open="' + esc(cid) + '">' + c + '</button>';
             }
             html += '</div>';
@@ -2263,8 +2340,7 @@ function renderRail() {
       renderRail();
     });
     body.querySelectorAll('[data-open]').forEach(el => el.onclick = e => {
-      const openInSplit = state.splitOpen && e.shiftKey;
-      openChapter(el.dataset.open, openInSplit);
+      openChapter(el.dataset.open, resolveTargetSplit(e.shiftKey));
     });
   } else if (state.activeTab === 'search') {
     const scopes = [['ALL','All'],['BOFM','BofM'],['NT','NT'],['OT','OT'],['DC','D&C'],['PGP','PGP'],['CONFERENCE','Conf']];
@@ -2276,7 +2352,11 @@ function renderRail() {
       if (state.searchData.matchedTopics.length) {
         html += '<div class="section-label">Topics: ' + esc(state.searchData.matchedTopics.join(' · ')) + '</div>';
       }
-      html += '<div class="hint" style="margin-bottom:8px">Click to open · Shift+Click to open in Split View</div>';
+      html += '<div class="hint" style="margin-bottom:8px">'
+        + (state.splitOpen
+          ? 'Click to open in active pane · Shift+Click for other pane'
+          : 'Click to open · Shift+Click to open in Split View')
+        + '</div>';
       state.searchData.results.forEach(r => {
         html += '<div class="list-card" data-open="' + esc(r.contentId) + '">'
           + '<div class="list-card-title"><span>' + esc(r.title) + '</span><span class="badge">' + esc(r.badge) + '</span></div>'
@@ -2307,7 +2387,7 @@ function renderRail() {
       renderRail();
     });
     body.querySelectorAll('[data-open]').forEach(el => el.onclick = e => {
-      openChapter(el.dataset.open, e.shiftKey);
+      openChapter(el.dataset.open, resolveTargetSplit(e.shiftKey));
     });
   } else if (state.activeTab === 'notes') {
     const q = state.noteFilter.toLowerCase();
@@ -2327,8 +2407,8 @@ function renderRail() {
     }
     body.innerHTML = html;
     $('noteFilterInput').oninput = e => { state.noteFilter = e.target.value; renderRail(); };
-    body.querySelectorAll('[data-open]').forEach(el => el.onclick = async () => {
-      await openChapter(el.dataset.open, false);
+    body.querySelectorAll('[data-open]').forEach(el => el.onclick = async e => {
+      await openChapter(el.dataset.open, resolveTargetSplit(e.shiftKey));
       state.activeNoteId = Number(el.dataset.nid);
       renderNotebook();
     });
@@ -2362,7 +2442,7 @@ function renderRail() {
       toast('Bookmark removed');
       renderRail();
     });
-    body.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openChapter(el.dataset.open, false));
+    body.querySelectorAll('[data-open]').forEach(el => el.onclick = e => openChapter(el.dataset.open, resolveTargetSplit(e.shiftKey)));
   }
 }
 
@@ -2778,11 +2858,14 @@ function ensureNotesVisible() {
 
 function closeSplitView() {
   state.splitOpen = false;
+  state.activePane = 'main';
   $('paneSplit').style.display = 'none';
   $('resizerSplit').style.display = 'none';
   $('stageArea').classList.remove('split-active');
   $('btnSplit').classList.remove('active');
+  updateActivePaneUi();
   applyPanelLayout();
+  if (state.activeTab === 'library') renderRail();
 }
 
 function wireDragResizer(handleEl, onMove, onReset) {
@@ -2955,8 +3038,15 @@ $('btnBookmark').onclick = async () => {
   if (state.activeTab === 'bookmarks') renderRail();
 };
 
+$('paneMain').addEventListener('pointerdown', () => { if (state.splitOpen) setActivePane('main'); });
+$('paneSplit').addEventListener('pointerdown', () => { if (state.splitOpen) setActivePane('split'); });
+$('btnTargetMain').onclick = () => setActivePane('main');
+$('btnTargetSplit').onclick = () => setActivePane('split');
+
 $('btnPrev').onclick = () => { if (state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false }); };
 $('btnNext').onclick = () => { if (state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false }); };
+$('btnSplitPrev').onclick = () => { if (state.splitChapter && state.splitChapter.prevId) openChapter(state.splitChapter.prevId, true, { preserveScroll: false }); };
+$('btnSplitNext').onclick = () => { if (state.splitChapter && state.splitChapter.nextId) openChapter(state.splitChapter.nextId, true, { preserveScroll: false }); };
 
 $('btnNewNote').onclick = () => {
   if (!state.chapter) return;
@@ -2970,8 +3060,10 @@ $('btnNewNote').onclick = () => {
 
 document.addEventListener('keydown', e => {
   if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
-  if (e.key === 'ArrowLeft' && state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false });
-  if (e.key === 'ArrowRight' && state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false });
+  const navSplit = isRightActive();
+  const activeCh = navSplit ? state.splitChapter : state.chapter;
+  if (e.key === 'ArrowLeft' && activeCh && activeCh.prevId) openChapter(activeCh.prevId, navSplit, { preserveScroll: false });
+  if (e.key === 'ArrowRight' && activeCh && activeCh.nextId) openChapter(activeCh.nextId, navSplit, { preserveScroll: false });
   if (e.key === '[' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     layoutState.railHidden = !layoutState.railHidden;
     applyPanelLayout();
