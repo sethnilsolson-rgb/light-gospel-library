@@ -64,6 +64,13 @@ class WifiGospelStudioServerTest {
             assertTrue(html.contains("/api/define"), "Studio must wire /api/define endpoint")
             assertTrue(html.contains("/api/dict/override"), "Studio must wire dictionary favorite pinning endpoint")
             assertTrue(html.contains("mainTrPills"), "Studio must show inline Bible translation switcher pills")
+            assertTrue(html.contains("/api/translations/download"), "Studio must support 1-click Bible translation download")
+            assertTrue(html.contains("resizerNotebook"), "Studio must include draggable Notes column resizer")
+            assertTrue(html.contains("resizerRail"), "Studio must include draggable Library rail resizer")
+            assertTrue(html.contains("resizerSplit"), "Studio must include draggable Split View resizer")
+            assertTrue(html.contains("btnToggleNotes"), "Studio must include Notes hide/show button")
+            assertTrue(html.contains("btnHideNotes"), "Studio must include Hide button inside Notes header")
+            assertTrue(html.contains("btnToggleRail"), "Studio must include Library hide/show button")
             assertTrue(html.contains("chapterCache"), "Studio must cache chapters client-side for fast navigation")
             assertTrue(html.contains("/api/overview"))
             assertTrue(html.contains("/api/chapter"))
@@ -153,10 +160,18 @@ class WifiGospelStudioServerTest {
         try {
             val esvDir = File(tempDir, "bible_translations/esv").apply { mkdirs() }
             File(esvDir, "ready.ok").writeText("ok")
+            val nltDir = File(tempDir, "bible_translations/nlt").apply { mkdirs() }
+            for (bookNum in 1..66) {
+                File(nltDir, "$bookNum.txt").writeText("1\t1\tVerse text\n")
+            }
+            val partialDir = File(tempDir, "bible_translations/nrsv").apply { mkdirs() }
+            File(partialDir, "1.txt").writeText("1\t1\tPartial only\n")
             val downloaded = BibleTranslationService.getDownloadedTranslations(tempDir)
             assertTrue(BibleTranslation.KJV in downloaded, "KJV should always be bundled")
             assertTrue(BibleTranslation.JST in downloaded, "JST should always be bundled")
             assertTrue(BibleTranslation.ESV in downloaded, "Downloaded ESV pack must be detected immediately")
+            assertTrue(BibleTranslation.NLT in downloaded, "Full 66-book pack without ready.ok must also be detected")
+            assertFalse(BibleTranslation.NRSV in downloaded, "Partial download without ready.ok must not be reported")
         } finally {
             tempDir.deleteRecursively()
         }

@@ -80,6 +80,16 @@ private data class StudioTranslationDto(
     val id: String,
     val badge: String,
     val name: String,
+    val approxSizeMb: String = "",
+)
+
+@Serializable
+private data class StudioDownloadTranslationResponseDto(
+    val ok: Boolean,
+    val translation: StudioTranslationDto? = null,
+    val translations: List<StudioTranslationDto> = emptyList(),
+    val availableTranslations: List<StudioTranslationDto> = emptyList(),
+    val error: String? = null,
 )
 
 @Serializable
@@ -98,6 +108,7 @@ private data class StudioOverviewDto(
     val hymnsClassic: List<StudioSimpleItemDto>,
     val handbook: List<StudioSimpleItemDto>,
     val translations: List<StudioTranslationDto>,
+    val availableTranslations: List<StudioTranslationDto> = emptyList(),
     val activeTranslationId: String,
     val lastReadId: String?,
     val lastReadTitle: String?,
@@ -474,6 +485,9 @@ class WifiGospelStudioServer(
                     method == "POST" && path == "/api/dict/override" -> {
                         handleSetDictOverride(repo!!, input, output, contentLength, acceptGzip, keepAlive)
                     }
+                    method == "POST" && path == "/api/translations/download" -> {
+                        handleDownloadTranslation(repo!!, input, output, query, contentLength, acceptGzip, keepAlive)
+                    }
                     method == "GET" && path == "/api/search" -> {
                         handleSearch(repo!!, output, query, acceptGzip, keepAlive)
                     }
@@ -606,15 +620,7 @@ class WifiGospelStudioServer(
             )
         }
 
-        // Always inspect disk directly so freshly downloaded translations (ESV, NRSV, NLT, etc.)
-        // are guaranteed to appear even if repository init is still running.
-        val downloadedSet = (
-            BibleTranslationService.getDownloadedTranslations(filesDir) +
-                repository.downloadedBibleTranslations.value
-            ).toSet()
-        val translations = BibleTranslation.entries
-            .filter { it in downloadedSet }
-            .map { t -> StudioTranslationDto(id = t.id, badge = t.shortBadge, name = t.displayName) }
+        val (translations, availableTranslations) = collectTranslationLists(repository)
 
         val lastRead = repository.getLastReadSync()
         val notes = repository.getAllNotesSync()
@@ -632,6 +638,7 @@ class WifiGospelStudioServer(
             hymnsClassic = hymns1985,
             handbook = handbook,
             translations = translations,
+            availableTranslations = availableTranslations,
             activeTranslationId = repository.activeBibleTranslation.value.id,
             lastReadId = lastRead?.contentId,
             lastReadTitle = lastRead?.title,
@@ -641,6 +648,72 @@ class WifiGospelStudioServer(
             highlightCount = highlights.size,
         )
         sendJson(output, 200, json.encodeToString(dto), acceptGzip, keepAlive)
+    }
+
+    private fun collectTranslationLists(
+        repository: GospelRepository,
+    ): Pair<List<StudioTranslationDto>, List<StudioTranslationDto>> {
+        // Always inspect disk directly (both server filesDir and repo filesDir) so downloaded
+        // translations (ESV, NRSV, NLT, etc.) are guaranteed to appear immediately.
+        val downloadedSet = (
+            BibleTranslationService.getDownloadedTranslations(filesDir) +
+                BibleTranslationService.getDownloadedTranslations(repository.filesDirOrNull()) +
+                repository.downloadedBibleTranslations.value
+            ).toSet()
+        val downloaded = BibleTranslation.entries
+            .filter { it in downloadedSet }
+            .map { t -> StudioTranslationDto(id = t.id, badge = t.shortBadge, name = t.displayName, approxSizeMb = t.approxSizeMb) }
+        val available = BibleTranslation.downloadable
+            .filter { it !in downloadedSet }
+            .map { t -> StudioTranslationDto(id = t.id, badge = t.shortBadge, name = t.displayName, approxSizeMb = t.approxSizeMb) }
+        return downloaded to available
+    }
+
+    private suspend fun handleDownloadTranslation(
+        repository: GospelRepository,
+        input: BufferedInputStream,
+        output: OutputStream,
+        query: String,
+        contentLength: Long,
+        acceptGzip: Boolean,
+        keepAlive: Boolean,
+    ) {
+        if (contentLength > 0L) drainBody(input, contentLength)
+        val trId = parseQueryParam(query, "id").orEmpty().trim()
+        val target = BibleTranslation.entries.firstOrNull { it.id.equals(trId, ignoreCase = true) }
+        if (target == null) {
+            val resp = StudioDownloadTranslationResponseDto(ok = false, error = "Unknown translation: $trId")
+            sendJson(output, 400, json.encodeToString(resp), acceptGzip, keepAlive)
+            return
+        }
+        onActivity("Downloading ${target.shortBadge} Bible…")
+        val downloadRes = if (target.isBuiltIn || BibleTranslationService.isDownloaded(filesDir, target)) {
+            Result.success(0)
+        } else {
+            val res = BibleTranslationService.downloadTranslation(filesDir, target) { _ -> }
+            repository.refreshDownloadedBibleTranslations()
+            res
+        }
+        val (downloaded, available) = collectTranslationLists(repository)
+        if (downloadRes.isSuccess) {
+            onActivity("${target.shortBadge} ready")
+            val resp = StudioDownloadTranslationResponseDto(
+                ok = true,
+                translation = StudioTranslationDto(target.id, target.shortBadge, target.displayName, target.approxSizeMb),
+                translations = downloaded,
+                availableTranslations = available,
+            )
+            sendJson(output, 200, json.encodeToString(resp), acceptGzip, keepAlive)
+        } else {
+            val errMsg = downloadRes.exceptionOrNull()?.message ?: "Download failed"
+            val resp = StudioDownloadTranslationResponseDto(
+                ok = false,
+                translations = downloaded,
+                availableTranslations = available,
+                error = errMsg,
+            )
+            sendJson(output, 500, json.encodeToString(resp), acceptGzip, keepAlive)
+        }
     }
 
     private suspend fun handleGetChapter(
@@ -1391,14 +1464,27 @@ class WifiGospelStudioServer(
     padding: 5px 8px; border-radius: 6px; font-size: 12.5px; font-weight: 500;
   }
 
-  /* 3-Column Studio Grid */
+  /* 3-Column Studio Grid with Resizable / Collapsible Panels */
   .workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; }
+
+  .resizer {
+    width: 6px; margin: 0 -3px; flex-shrink: 0; cursor: col-resize; position: relative; z-index: 20;
+    background: transparent;
+  }
+  .resizer::after {
+    content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px;
+    background: transparent; transition: background .12s;
+  }
+  .resizer:hover::after, .resizer.dragging::after { background: var(--ink-muted); }
 
   /* Left Rail */
   .rail {
-    width: 286px; flex-shrink: 0; border-right: 1px solid var(--border); background: var(--surface);
+    width: 276px; min-width: 180px; max-width: 440px; flex-shrink: 0;
+    border-right: 1px solid var(--border); background: var(--surface);
     display: flex; flex-direction: column; min-height: 0;
   }
+  .rail.hidden { display: none !important; }
   .rail-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--border); }
   .rail-tab {
     border: none; background: transparent; padding: 11px 4px; font-size: 12px; font-weight: 500;
@@ -1469,6 +1555,7 @@ class WifiGospelStudioServer(
   .tr-pill.active { background: var(--accent); color: var(--accent-fg); }
 
   .reader-scroll { flex: 1; overflow-y: auto; padding: 34px 28px 96px; }
+  .stage.split-active .reader-scroll { padding: 24px 20px 88px; }
   .reader-col { max-width: 680px; margin: 0 auto; font-family: var(--reader-font); font-size: var(--reader-size); line-height: 1.72; }
   .reader-col.serif { font-family: var(--serif-font); }
 
@@ -1504,9 +1591,12 @@ class WifiGospelStudioServer(
 
   /* Right Study Notebook & Dictionary */
   .notebook {
-    width: 356px; flex-shrink: 0; border-left: 1px solid var(--border); background: var(--surface);
+    width: 340px; min-width: 200px; max-width: 540px; flex-shrink: 0;
+    border-left: 1px solid var(--border); background: var(--surface);
     display: flex; flex-direction: column; min-height: 0;
   }
+  .notebook.hidden { display: none !important; }
+  .nb-head-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .nb-head {
     padding: 13px 16px; border-bottom: 1px solid var(--border); display: flex;
     align-items: center; justify-content: space-between; gap: 8px;
@@ -1606,20 +1696,22 @@ class WifiGospelStudioServer(
       <span class="sync-pill" id="syncPill" title="Connected to your Light Phone over local Wi-Fi"><span class="sync-led" id="syncLed"></span><span id="syncText">Live on Light Phone</span></span>
     </div>
     <div class="toolbar">
-      <select id="trSelect" class="select" title="Bible Translation" style="display:none"></select>
+      <button id="btnToggleRail" class="btn sm active" title="Show or hide Library sidebar (shortcut: [)">Library</button>
+      <select id="trSelect" class="select" title="Bible Translation (or download more to your Light Phone)" style="display:none"></select>
       <button id="btnSplit" class="btn" title="Compare Bible translations or cross-reference two chapters side by side">Split View</button>
       <button id="btnPara" class="btn" title="Toggle 1830 Paragraph Mode vs Verse Mode">Paragraphs</button>
       <button id="btnFontDec" class="btn sm" title="Smaller text">A−</button>
       <button id="btnFontInc" class="btn sm" title="Larger text">A+</button>
       <button id="btnSerif" class="btn sm" title="Toggle Light Font / Serif">Font: Light</button>
       <button id="btnTheme" class="btn sm" title="Toggle Dark / Light">Light</button>
+      <button id="btnToggleNotes" class="btn sm active" title="Show or hide Notes panel (shortcut: ])">Notes</button>
       <a class="btn" href="/api/backup/export" style="text-decoration:none">Export ZIP</a>
     </div>
   </header>
 
   <div class="workspace">
     <!-- LEFT RAIL -->
-    <aside class="rail">
+    <aside class="rail" id="railPanel">
       <div class="rail-tabs">
         <button class="rail-tab active" data-tab="library">Library</button>
         <button class="rail-tab" data-tab="search">Search</button>
@@ -1628,9 +1720,10 @@ class WifiGospelStudioServer(
       </div>
       <div id="railBody" class="rail-body"></div>
     </aside>
+    <div id="resizerRail" class="resizer" title="Drag to resize Library (double-click to reset)"></div>
 
     <!-- CENTER READING STAGE -->
-    <main class="stage">
+    <main class="stage" id="stageArea">
       <section class="pane" id="paneMain">
         <div class="pane-header">
           <div class="pane-title-wrap">
@@ -1650,6 +1743,8 @@ class WifiGospelStudioServer(
         </div>
       </section>
 
+      <div id="resizerSplit" class="resizer" style="display:none" title="Drag to resize split panes (double-click to reset)"></div>
+
       <section class="pane" id="paneSplit" style="display:none">
         <div class="pane-header">
           <div class="pane-title-wrap">
@@ -1667,11 +1762,16 @@ class WifiGospelStudioServer(
       </section>
     </main>
 
+    <div id="resizerNotebook" class="resizer" title="Drag to resize Notes (double-click to reset)"></div>
+
     <!-- RIGHT STUDY NOTEBOOK & DICTIONARY -->
-    <aside class="notebook">
+    <aside class="notebook" id="notebookPanel">
       <div class="nb-head">
         <div class="nb-title" id="nbHeading">Chapter Notes</div>
-        <button id="btnNewNote" class="btn sm primary">+ Note</button>
+        <div class="nb-head-actions">
+          <button id="btnNewNote" class="btn sm primary">+ Note</button>
+          <button id="btnHideNotes" class="btn sm" title="Hide Notes panel (shortcut: ])">Hide</button>
+        </div>
       </div>
       <div id="nbBody" class="nb-body"></div>
     </aside>
@@ -1816,11 +1916,52 @@ async function boot() {
 
 function populateTranslationSelects() {
   const trs = (state.overview && state.overview.translations) || [];
+  const avail = (state.overview && state.overview.availableTranslations) || [];
   ['trSelect', 'splitTrSelect'].forEach((id, idx) => {
     const sel = $(id);
-    sel.innerHTML = trs.map(t => '<option value="' + esc(t.id) + '">' + esc(t.badge + ' · ' + t.name) + '</option>').join('');
+    let html = trs.map(t => '<option value="' + esc(t.id) + '">' + esc(t.badge + ' · ' + t.name) + '</option>').join('');
+    if (avail.length) {
+      html += '<optgroup label="Download to Light Phone">'
+        + avail.map(t => '<option value="dl:' + esc(t.id) + '">+ Download ' + esc(t.badge + ' · ' + t.name + (t.approxSizeMb ? ' (' + t.approxSizeMb + ')' : '')) + '</option>').join('')
+        + '</optgroup>';
+    }
+    sel.innerHTML = html;
     sel.value = idx === 0 ? state.translationId : state.splitTranslationId;
   });
+}
+
+async function downloadAndSelectTranslation(trId, inSplit) {
+  const avail = (state.overview && state.overview.availableTranslations) || [];
+  const meta = avail.find(t => t.id === trId);
+  const label = meta ? meta.badge : trId.toUpperCase();
+  toast('Downloading ' + label + ' to Light Phone…');
+  try {
+    const res = await api('/api/translations/download?id=' + encodeURIComponent(trId), { method: 'POST' });
+    if (res && res.ok) {
+      if (state.overview) {
+        state.overview.translations = res.translations || state.overview.translations;
+        state.overview.availableTranslations = res.availableTranslations || [];
+      }
+      if (inSplit) {
+        state.splitTranslationId = trId;
+      } else {
+        state.translationId = trId;
+      }
+      populateTranslationSelects();
+      toast(label + ' downloaded & ready');
+      if (inSplit && state.splitChapter) {
+        openChapter(state.splitChapter.id, true, { preserveScroll: true, forceRefresh: true });
+      } else if (!inSplit && state.chapter) {
+        openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true, forceRefresh: true });
+      }
+    } else {
+      populateTranslationSelects();
+      toast((res && res.error) || ('Could not download ' + label));
+    }
+  } catch (e) {
+    populateTranslationSelects();
+    toast('Download failed — check phone Wi-Fi');
+  }
 }
 
 function renderMainTranslationPills(ch) {
@@ -1885,6 +2026,8 @@ async function openChapter(contentId, inSplit, opts) {
     state.splitChapter = ch;
     state.splitOpen = true;
     $('paneSplit').style.display = 'flex';
+    $('resizerSplit').style.display = 'block';
+    $('stageArea').classList.add('split-active');
     $('btnSplit').classList.add('active');
     renderPane(ch, true, preserveScroll ? savedScroll : 0);
   } else {
@@ -1987,6 +2130,7 @@ function renderPane(ch, isSplit, restoreScrollTop) {
       e.stopPropagation();
       const nid = Number(sp.dataset.noteId);
       state.activeNoteId = nid;
+      ensureNotesVisible();
       renderNotebook();
       const card = document.querySelector('.note-card[data-id="' + nid + '"]');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -2424,6 +2568,7 @@ async function lookupSelectedWord(sel) {
   if (!ch) return;
   const word = (sel.quotedText || '').trim();
   if (!word) return;
+  ensureNotesVisible();
   const key = ch.id + '|' + ch.translationId + '|' + sel.pidx + '|' + sel.startChar + '|' + word.toLowerCase();
   if (defineCache.has(key)) {
     state.dictLookup = { loading: false, word, data: defineCache.get(key), activeHitIdx: 0, selection: sel };
@@ -2523,6 +2668,7 @@ $('popNote').onclick = () => {
   $('selPop').style.display = 'none';
   if (!s || !state.chapter) return;
   window.getSelection().removeAllRanges();
+  ensureNotesVisible();
   state.composer = {
     id: null, contentId: state.chapter.id, chapterTitle: state.chapter.title,
     anchorsEncoded: s.anchorsEncoded, quotedText: s.quotedText, noteText: '',
@@ -2563,6 +2709,133 @@ $('popCopy').onclick = () => {
   toast('Copied quote with citation');
 };
 
+// Panel collapse, resize & persistence (Library rail, Split panes, Notes column)
+const LAYOUT_KEY = 'gl_studio_layout_v1';
+const layoutState = (() => {
+  try {
+    return Object.assign({ railHidden: false, notesHidden: false, railW: 276, notesW: 340, splitRatio: 0.5 }, JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'));
+  } catch (_) {
+    return { railHidden: false, notesHidden: false, railW: 276, notesW: 340, splitRatio: 0.5 };
+  }
+})();
+
+function saveLayoutState() {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layoutState)); } catch (_) {}
+}
+
+function applyPanelLayout() {
+  const rail = $('railPanel');
+  const nb = $('notebookPanel');
+  const rRail = $('resizerRail');
+  const rNb = $('resizerNotebook');
+  rail.classList.toggle('hidden', !!layoutState.railHidden);
+  rRail.style.display = layoutState.railHidden ? 'none' : 'block';
+  if (!layoutState.railHidden) rail.style.width = Math.max(180, Math.min(440, layoutState.railW || 276)) + 'px';
+  $('btnToggleRail').classList.toggle('active', !layoutState.railHidden);
+
+  nb.classList.toggle('hidden', !!layoutState.notesHidden);
+  rNb.style.display = layoutState.notesHidden ? 'none' : 'block';
+  if (!layoutState.notesHidden) nb.style.width = Math.max(200, Math.min(540, layoutState.notesW || 340)) + 'px';
+  $('btnToggleNotes').classList.toggle('active', !layoutState.notesHidden);
+
+  if (state.splitOpen) {
+    const ratio = Math.max(0.25, Math.min(0.75, layoutState.splitRatio || 0.5));
+    $('paneMain').style.flex = String(ratio);
+    $('paneSplit').style.flex = String(1 - ratio);
+  } else {
+    $('paneMain').style.flex = '1';
+    $('paneSplit').style.flex = '1';
+  }
+}
+
+function ensureNotesVisible() {
+  if (layoutState.notesHidden) {
+    layoutState.notesHidden = false;
+    applyPanelLayout();
+    saveLayoutState();
+  }
+}
+
+function closeSplitView() {
+  state.splitOpen = false;
+  $('paneSplit').style.display = 'none';
+  $('resizerSplit').style.display = 'none';
+  $('stageArea').classList.remove('split-active');
+  $('btnSplit').classList.remove('active');
+  applyPanelLayout();
+}
+
+function wireDragResizer(handleEl, onMove, onReset) {
+  handleEl.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    handleEl.classList.add('dragging');
+    document.body.classList.add('resizing');
+    const move = ev => onMove(ev);
+    const up = () => {
+      handleEl.classList.remove('dragging');
+      document.body.classList.remove('resizing');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      saveLayoutState();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  });
+  handleEl.addEventListener('dblclick', () => {
+    onReset();
+    applyPanelLayout();
+    saveLayoutState();
+  });
+}
+
+wireDragResizer(
+  $('resizerRail'),
+  e => {
+    layoutState.railW = Math.max(180, Math.min(440, Math.round(e.clientX)));
+    $('railPanel').style.width = layoutState.railW + 'px';
+  },
+  () => { layoutState.railW = 276; }
+);
+
+wireDragResizer(
+  $('resizerNotebook'),
+  e => {
+    layoutState.notesW = Math.max(200, Math.min(540, Math.round(window.innerWidth - e.clientX)));
+    $('notebookPanel').style.width = layoutState.notesW + 'px';
+  },
+  () => { layoutState.notesW = 340; }
+);
+
+wireDragResizer(
+  $('resizerSplit'),
+  e => {
+    const rect = $('stageArea').getBoundingClientRect();
+    if (rect.width <= 0) return;
+    layoutState.splitRatio = Math.max(0.25, Math.min(0.75, (e.clientX - rect.left) / rect.width));
+    $('paneMain').style.flex = String(layoutState.splitRatio);
+    $('paneSplit').style.flex = String(1 - layoutState.splitRatio);
+  },
+  () => { layoutState.splitRatio = 0.5; }
+);
+
+$('btnToggleRail').onclick = () => {
+  layoutState.railHidden = !layoutState.railHidden;
+  applyPanelLayout();
+  saveLayoutState();
+};
+$('btnToggleNotes').onclick = () => {
+  layoutState.notesHidden = !layoutState.notesHidden;
+  applyPanelLayout();
+  saveLayoutState();
+};
+$('btnHideNotes').onclick = () => {
+  layoutState.notesHidden = true;
+  applyPanelLayout();
+  saveLayoutState();
+};
+
+applyPanelLayout();
+
 // Topbar & navigation events
 document.querySelectorAll('.rail-tab').forEach(btn => btn.onclick = () => {
   document.querySelectorAll('.rail-tab').forEach(b => b.classList.remove('active'));
@@ -2572,12 +2845,22 @@ document.querySelectorAll('.rail-tab').forEach(btn => btn.onclick = () => {
 });
 
 $('trSelect').onchange = e => {
-  state.translationId = e.target.value;
+  const val = e.target.value;
+  if (val.startsWith('dl:')) {
+    downloadAndSelectTranslation(val.slice(3), false);
+    return;
+  }
+  state.translationId = val;
   if (state.chapter) openChapter(state.chapter.id, false, { preserveScroll: true, keepComposer: true });
 };
 
 $('splitTrSelect').onchange = e => {
-  state.splitTranslationId = e.target.value;
+  const val = e.target.value;
+  if (val.startsWith('dl:')) {
+    downloadAndSelectTranslation(val.slice(3), true);
+    return;
+  }
+  state.splitTranslationId = val;
   if (state.splitChapter) openChapter(state.splitChapter.id, true, { preserveScroll: true });
 };
 
@@ -2587,27 +2870,23 @@ $('btnCompareAlt').onclick = () => {
   state.splitTranslationId = altTr;
   $('splitTrSelect').value = altTr;
   openChapter(state.chapter.id, true);
+  applyPanelLayout();
 };
 
 $('btnSplit').onclick = () => {
   if (state.splitOpen) {
-    state.splitOpen = false;
-    $('paneSplit').style.display = 'none';
-    $('btnSplit').classList.remove('active');
+    closeSplitView();
   } else if (state.chapter) {
     state.splitTranslationId = state.chapter.isBible
       ? preferredCompareTranslation(state.chapter.translationId).id
       : state.translationId;
     $('splitTrSelect').value = state.splitTranslationId;
     openChapter(state.chapter.id, true);
+    applyPanelLayout();
   }
 };
 
-$('btnCloseSplit').onclick = () => {
-  state.splitOpen = false;
-  $('paneSplit').style.display = 'none';
-  $('btnSplit').classList.remove('active');
-};
+$('btnCloseSplit').onclick = () => closeSplitView();
 
 $('btnPara').onclick = () => {
   state.paraMode = !state.paraMode;
@@ -2661,6 +2940,7 @@ $('btnNext').onclick = () => { if (state.chapter && state.chapter.nextId) openCh
 
 $('btnNewNote').onclick = () => {
   if (!state.chapter) return;
+  ensureNotesVisible();
   state.composer = {
     id: null, contentId: state.chapter.id, chapterTitle: state.chapter.title,
     anchorsEncoded: '', quotedText: '', noteText: '',
@@ -2672,6 +2952,16 @@ document.addEventListener('keydown', e => {
   if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
   if (e.key === 'ArrowLeft' && state.chapter && state.chapter.prevId) openChapter(state.chapter.prevId, false, { preserveScroll: false });
   if (e.key === 'ArrowRight' && state.chapter && state.chapter.nextId) openChapter(state.chapter.nextId, false, { preserveScroll: false });
+  if (e.key === '[' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    layoutState.railHidden = !layoutState.railHidden;
+    applyPanelLayout();
+    saveLayoutState();
+  }
+  if (e.key === ']' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    layoutState.notesHidden = !layoutState.notesHidden;
+    applyPanelLayout();
+    saveLayoutState();
+  }
   if ((e.key === 'd' || e.key === 'D') && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const info = computeSelectionInStage();
     if (info && info.quotedText) {

@@ -79,7 +79,11 @@ object BibleTranslationService {
     fun isDownloaded(filesDir: File?, translation: BibleTranslation): Boolean {
         if (translation.isBuiltIn) return true
         val dir = filesDir ?: return false
-        return File(translationDir(dir, translation), READY_MARKER).isFile
+        val trDir = translationDir(dir, translation)
+        if (File(trDir, READY_MARKER).isFile) return true
+        // Resilient fallback if a full translation is intact on disk without ready.ok
+        val bookCount = trDir.listFiles { f -> f.isFile && f.name.endsWith(".txt") }?.size ?: 0
+        return bookCount >= MIN_EXPECTED_BOOKS
     }
 
     fun getDownloadedTranslations(filesDir: File?): List<BibleTranslation> {
@@ -176,7 +180,7 @@ object BibleTranslationService {
         if (translation.isBuiltIn || filesDir == null) return null
         val bookNum = bookNumberFor(volumeId, bookId) ?: return null
         val dir = translationDir(filesDir, translation)
-        if (!File(dir, READY_MARKER).isFile) return null
+        if (!isDownloaded(filesDir, translation)) return null
         val bookFile = File(dir, "$bookNum.txt")
         if (!bookFile.isFile) return null
 
