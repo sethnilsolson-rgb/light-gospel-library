@@ -224,31 +224,13 @@ class BookmarksScreen(
 
         val dateFormatter = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
-        LaunchedEffect(editingNote) {
-            val activeEdit = editingNote ?: return@LaunchedEffect
-            editReaderNote(
-                title = activeEdit.chapterTitle.ifBlank { "Edit Note" },
-                quotedExcerpt = activeEdit.quotedText,
-                initialText = activeEdit.noteText,
-                onSave = { updated ->
-                    viewModel.updateNoteText(activeEdit, updated)
-                    editingNote = null
-                },
-                onBack = { editingNote = null },
-                onDelete = {
-                    viewModel.deleteNote(activeEdit)
-                    editingNote = null
-                },
-            )
-        }
-
         LightTheme(colors = themeColors) {
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
-                    .swipeToBack { navigateUp() }
+                    .then(if (editingNote == null) Modifier.swipeToBack { navigateUp() } else Modifier)
             ) {
                 val sidePad = 1.5f.gridUnitsAsDp()
                 val colors = LightThemeTokens.colors
@@ -649,6 +631,28 @@ class BookmarksScreen(
                             }
                         }
                     }
+                }
+
+                // Full-box compact note composer (matches Light Journal)
+                editingNote?.let { activeEdit ->
+                    ReaderNoteComposer(
+                        title = activeEdit.chapterTitle.ifBlank { "Edit Note" },
+                        quotedExcerpt = activeEdit.quotedText,
+                        initialText = activeEdit.noteText,
+                        keyboardOptionsFlow = keyboardOptionsFlow,
+                        vibrator = vibrator,
+                        onSave = { updated ->
+                            viewModel.updateNoteText(activeEdit, updated)
+                            editingNote = null
+                        },
+                        onBack = { editingNote = null },
+                        onDelete = {
+                            viewModel.deleteNote(activeEdit)
+                            editingNote = null
+                        },
+                        editorKey = activeEdit.id,
+                        isForeground = isForeground,
+                    )
                 }
             }
         }

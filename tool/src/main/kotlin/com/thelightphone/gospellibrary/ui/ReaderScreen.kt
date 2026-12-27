@@ -2271,22 +2271,6 @@ class ReaderScreen(
             }
         }
 
-        LaunchedEffect(composingNote) {
-            val activeComposing = composingNote ?: return@LaunchedEffect
-            editReaderNote(
-                title = chapter?.title ?: "Note",
-                quotedExcerpt = activeComposing.quotedExcerpt,
-                initialText = activeComposing.existingNote?.noteText.orEmpty(),
-                onSave = { viewModel.saveComposingNote(it) },
-                onBack = { viewModel.dismissNoteComposer() },
-                onDelete = if (activeComposing.existingNote != null) {
-                    { viewModel.deleteComposingNote() }
-                } else {
-                    null
-                },
-            )
-        }
-
         LightTheme(colors = themeColors) {
 
             Box(
@@ -2294,7 +2278,7 @@ class ReaderScreen(
                     .fillMaxSize()
                     .background(LightThemeTokens.colors.background)
                     .readerHorizontalSwipes(
-                        enabled = !isOverlayOpen && !isNavOverlayOpen &&
+                        enabled = !isOverlayOpen && !isNavOverlayOpen && composingNote == null &&
                             (!activeSheetMusic || sheetViewMode != SheetMusicViewMode.PAN || sheetZoomScale <= 1.02f),
                         onEdgeSwipeBack = {
                             if (isSelectingNoteWords) {
@@ -3547,6 +3531,26 @@ class ReaderScreen(
                                 }
                         )
                     }
+                }
+
+                // Full-box compact note composer (matches Light Journal; preserves reader scroll)
+                composingNote?.let { activeComposing ->
+                    ReaderNoteComposer(
+                        title = chapter?.title ?: "Note",
+                        quotedExcerpt = activeComposing.quotedExcerpt,
+                        initialText = activeComposing.existingNote?.noteText.orEmpty(),
+                        keyboardOptionsFlow = keyboardOptionsFlow,
+                        vibrator = vibrator,
+                        onSave = { viewModel.saveComposingNote(it) },
+                        onBack = { viewModel.dismissNoteComposer() },
+                        onDelete = if (activeComposing.existingNote != null) {
+                            { viewModel.deleteComposingNote() }
+                        } else {
+                            null
+                        },
+                        editorKey = activeComposing,
+                        isForeground = isForeground,
+                    )
                 }
             }
         }
