@@ -12,8 +12,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
 
 object LanguageContentService {
@@ -221,14 +219,7 @@ object LanguageContentService {
         htmlBody: String,
         fallbackTitle: String,
     ): TranslatedChapterEntity? {
-        val bodyBlockStart = htmlBody.indexOf("""<div class="body-block">""")
-        val bodyHtml = if (bodyBlockStart != -1) {
-            val sub = htmlBody.substring(bodyBlockStart)
-            val footerIdx = sub.indexOf("<footer")
-            if (footerIdx != -1) sub.substring(0, footerIdx) else sub
-        } else {
-            htmlBody
-        }
+        val bodyHtml = ConferenceSyncService.extractBalancedBodyBlock(htmlBody)
 
         val verseRegex = Regex(
             """<p[^>]*class="[^"]*verse[^"]*"[^>]*>(.*?)</p>""",
@@ -284,24 +275,7 @@ object LanguageContentService {
     }
 
     private fun fetchApiPage(langCode: String, uriPath: String): String {
-        val fullUrl = "https://www.churchofjesuschrist.org/study/api/v3/language-pages/type/content?lang=$langCode&uri=$uriPath"
-        var connection: HttpURLConnection? = null
-        try {
-            val url = URI(fullUrl).toURL()
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
-                readTimeout = 15000
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "Mozilla/5.0 (LightPhone GospelLibrary/1.0)")
-            }
-            val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                error("HTTP $code for $uriPath ($langCode)")
-            }
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            connection?.disconnect()
-        }
+        return ConferenceSyncService.fetchStudyPage(uriPath, langCode = langCode)
+            ?: error("HTTP 404 for $uriPath ($langCode)")
     }
 }

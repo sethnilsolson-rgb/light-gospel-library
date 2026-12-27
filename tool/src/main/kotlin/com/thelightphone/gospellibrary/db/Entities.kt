@@ -52,6 +52,7 @@ data class ConferenceTalkEntity(
     val speakerTitle: String,
     val summary: String,
     val paragraphs: String,
+    val audioUrl: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
 )
 

@@ -1534,9 +1534,16 @@ class GospelRepository(
     suspend fun getConferencePeriods(langCode: String = GospelLanguage.ENG.code): List<ConferencePeriod> =
         withContext(Dispatchers.IO) {
             ensureConferenceAssetLoaded()
+            val dbTalks = database.conferenceTalkDao().getAllTalksSync()
             if (langCode != GospelLanguage.ENG.code) {
                 val translated = database.languageDao().getTranslatedConferenceTalksSync(langCode)
                 if (translated.isNotEmpty()) {
+                    val englishAudioById = buildMap<String, String> {
+                        dbTalks.forEach { if (it.audioUrl.isNotBlank()) put(it.talkId, it.audioUrl) }
+                        GeneralConferenceData.getBundledTalkEntities().forEach {
+                            if (it.audioUrl.isNotBlank()) put(it.talkId, it.audioUrl)
+                        }
+                    }
                     return@withContext translated
                         .groupBy { it.periodId }
                         .entries
@@ -1560,6 +1567,7 @@ class GospelRepository(
                                                 session = t.sessionName,
                                                 period = t.periodName,
                                                 summary = t.summary,
+                                                audioUrl = englishAudioById[t.talkId],
                                             )
                                         }
                                     )
@@ -1574,9 +1582,43 @@ class GospelRepository(
                         }
                 }
             }
-            val dbTalks = database.conferenceTalkDao().getAllTalksSync()
             GeneralConferenceData.getConferencePeriods(dbTalks)
         }
+
+    /**
+     * Returns the full ordered conference talk queue for the period containing [talkId].
+     * Preserves localized titles/speakers when [langCode] is downloaded, while keeping
+     * verified English audio URLs as fallback.
+     */
+    suspend fun getConferenceTalkQueue(
+        talkId: String,
+        langCode: String = GospelLanguage.ENG.code,
+    ): List<ConferenceTalk> = withContext(Dispatchers.IO) {
+        ensureConferenceAssetLoaded()
+        val dbTalks = database.conferenceTalkDao().getAllTalksSync()
+        val englishQueue = GeneralConferenceData.getTalkQueueForTalk(talkId, dbTalks)
+        if (langCode == GospelLanguage.ENG.code || englishQueue.isEmpty()) {
+            return@withContext englishQueue
+        }
+        val translatedById = database.languageDao()
+            .getTranslatedConferenceTalksSync(langCode)
+            .associateBy { it.talkId }
+        if (translatedById.isEmpty()) return@withContext englishQueue
+        englishQueue.map { engTalk ->
+            val tr = translatedById[engTalk.id]
+            if (tr != null) {
+                engTalk.copy(
+                    title = tr.title.ifBlank { engTalk.title },
+                    speaker = tr.speaker.ifBlank { engTalk.speaker },
+                    speakerTitle = tr.speakerTitle.ifBlank { engTalk.speakerTitle },
+                    session = tr.sessionName.ifBlank { engTalk.session },
+                    period = tr.periodName.ifBlank { engTalk.period },
+                )
+            } else {
+                engTalk
+            }
+        }
+    }
 
     suspend fun getContent(contentId: String): ContentChapter? = getEnglishContent(contentId)
 
@@ -1785,10 +1827,10 @@ class GospelRepository(
         ensureHandbookLoaded()
         val dbTalks = database.conferenceTalkDao().getAllTalksSync()
         val mergedById = LinkedHashMap<String, ConferenceTalkEntity>()
-        GeneralConferenceData.getBundledTalkEntities().forEach { mergedById[it.talkId] = it }
         dbTalks
             .filter { it.periodId >= "2026-10" && !it.talkId.contains("2024-10") }
             .forEach { mergedById[it.talkId] = it }
+        GeneralConferenceData.getBundledTalkEntities().forEach { mergedById[it.talkId] = it }
 
         val syncedHymns = database.hymnDao().getAllSyncedHymnsSync()
         val allHymns = HymnsData.getAllMergedHymns(syncedHymns)

@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         NoteEntity::class,
         SyncedHandbookChapterEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class GospelDatabase : RoomDatabase() {
@@ -189,5 +189,20 @@ abstract class GospelDatabase : RoomDatabase() {
                 )
             }
         }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conference_talks` ADD COLUMN `audioUrl` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+        )
     }
 }

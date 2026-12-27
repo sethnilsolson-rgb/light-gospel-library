@@ -32,13 +32,7 @@ val gospelExportStudyJob: LightJobHandler = { ctx, _ ->
                 GospelDatabase::class.java,
                 GospelRepository.DATABASE_NAME,
             ) {
-                addMigrations(
-                    GospelDatabase.MIGRATION_2_3,
-                    GospelDatabase.MIGRATION_3_4,
-                    GospelDatabase.MIGRATION_4_5,
-                    GospelDatabase.MIGRATION_5_6,
-                    GospelDatabase.MIGRATION_6_7,
-                )
+                addMigrations(*GospelDatabase.ALL_MIGRATIONS)
                 fallbackToDestructiveMigration()
             }
         },

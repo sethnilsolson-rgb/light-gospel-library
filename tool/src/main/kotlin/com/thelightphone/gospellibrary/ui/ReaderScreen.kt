@@ -62,6 +62,7 @@ import androidx.lifecycle.viewModelScope
 import com.thelightphone.gospellibrary.data.BibleTranslationService
 import com.thelightphone.gospellibrary.data.BibleParagraphBreaks
 import com.thelightphone.gospellibrary.data.Bom1830ParagraphBreaks
+import com.thelightphone.gospellibrary.data.ConferenceAudioController
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.data.SheetMusicLoadResult
 import com.thelightphone.gospellibrary.data.SheetMusicViewMode
@@ -69,6 +70,7 @@ import com.thelightphone.gospellibrary.db.BookmarkEntity
 import com.thelightphone.gospellibrary.db.GospelDatabase
 import com.thelightphone.gospellibrary.db.NoteEntity
 import com.thelightphone.gospellibrary.model.BibleTranslation
+import com.thelightphone.gospellibrary.model.ConferenceTalk
 import com.thelightphone.gospellibrary.model.ContentChapter
 import com.thelightphone.gospellibrary.model.ContentType
 import com.thelightphone.gospellibrary.model.DictionaryScopeHelper
@@ -88,7 +90,10 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.audio.DefaultLightAudio
+import com.thelightphone.sdk.audio.LightAudio
 import com.thelightphone.sdk.buildDatabase
+import java.io.File
 import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -1323,6 +1328,40 @@ class ReaderViewModel(
             }
         }
     }
+
+    fun playOrToggleConferenceAudio(audio: LightAudio, filesDir: File?) {
+        val ch = _chapter.value ?: return
+        if (ch.type != ContentType.GENERAL_CONFERENCE) return
+        val langCode = _currentLanguage.value.code
+        viewModelScope.launch {
+            val loadedQueue = repository.getConferenceTalkQueue(ch.id, langCode)
+            val queue = if (loadedQueue.any { it.id == ch.id }) {
+                loadedQueue
+            } else {
+                val speaker = ch.subtitle?.substringBefore(" • ")?.trim().orEmpty()
+                val period = ch.subtitle?.substringAfter(" • ", "")?.trim().orEmpty()
+                listOf(
+                    ConferenceTalk(
+                        id = ch.id,
+                        title = ch.title,
+                        speaker = speaker,
+                        speakerTitle = "",
+                        session = "",
+                        period = period,
+                        summary = "",
+                        audioUrl = ch.audioUrl,
+                    )
+                )
+            }
+            ConferenceAudioController.playOrToggleTalk(
+                queue = queue,
+                startTalkId = ch.id,
+                langCode = langCode,
+                audio = audio,
+                filesDir = filesDir,
+            )
+        }
+    }
 }
 
 class ReaderScreen(
@@ -1332,6 +1371,7 @@ class ReaderScreen(
 ) : LightScreen<Unit, ReaderViewModel>(sealedActivity) {
 
     private val vibrator = sealedActivity.vibrator
+    private val lightAudio = DefaultLightAudio(sealedActivity)
     private val isForegroundFlow = MutableStateFlow(true)
     private val wheelActions = MutableSharedFlow<WheelReaderAction>(extraBufferCapacity = 64)
 
@@ -1469,13 +1509,7 @@ class ReaderScreen(
                 GospelDatabase::class.java,
                 GospelRepository.DATABASE_NAME
             ) {
-                addMigrations(
-                    GospelDatabase.MIGRATION_2_3,
-                    GospelDatabase.MIGRATION_3_4,
-                    GospelDatabase.MIGRATION_4_5,
-                    GospelDatabase.MIGRATION_5_6,
-                    GospelDatabase.MIGRATION_6_7,
-                )
+                addMigrations(*GospelDatabase.ALL_MIGRATIONS)
                 fallbackToDestructiveMigration()
             }
         },
@@ -1536,7 +1570,19 @@ class ReaderScreen(
         val sheetMusicError by viewModel.sheetMusicError.collectAsState()
         val sheetMusicPaperMode by viewModel.sheetMusicPaperMode.collectAsState()
         val isHymn = chapter?.type == ContentType.HYMN
+        val isConferenceTalk = chapter?.type == ContentType.GENERAL_CONFERENCE
         val activeSheetMusic = isHymn && isSheetMusicMode
+        val audioState by ConferenceAudioController.state.collectAsState()
+        val isCurrentTalkAudioActive = isConferenceTalk && audioState.isVisible && audioState.activeTalkId == chapter?.id
+
+        LaunchedEffect(isConferenceTalk, currentLanguage.code) {
+            if (isConferenceTalk) {
+                ConferenceAudioController.refreshSavedOfflineTalks(
+                    filesDir = lightContext.filesDir,
+                    langCode = currentLanguage.code,
+                )
+            }
+        }
         val supportsParagraphMode = chapter?.let { ParagraphModeFormatter.supportsParagraphMode(it.type) } == true
         val useParagraphMode = paragraphMode && supportsParagraphMode
         val flowingParagraphs = remember(chapter?.id, chapter?.langCode, chapter?.verses, useParagraphMode) {
@@ -1922,6 +1968,9 @@ class ReaderScreen(
             chapter?.id,
             chapter?.nextId,
             chapter?.prevId,
+            isConferenceTalk,
+            isCurrentTalkAudioActive,
+            audioState.isPlaying,
             matchedBookmark,
             pageMode,
             paragraphMode,
@@ -1943,6 +1992,16 @@ class ReaderScreen(
                         trailing = "${studySession.screens.size.coerceAtLeast(1)}/5",
                     )
                 )
+                if (isConferenceTalk) {
+                    val playingThis = isCurrentTalkAudioActive && audioState.isPlaying
+                    add(
+                        WheelDialItem(
+                            id = "listen",
+                            title = if (playingThis) "Pause Talk Audio" else "Listen to Talk",
+                            trailing = if (playingThis) "Pause" else "Play",
+                        )
+                    )
+                }
                 if (pageMode == ReaderPageMode.PAGED && currentPageIdx > 0) {
                     add(WheelDialItem("prev_page", "Previous Page", trailing = "‹"))
                 }
@@ -2072,6 +2131,10 @@ class ReaderScreen(
                 "accel" -> viewModel.toggleWheelSpinAcceleration()
                 "invert_wheel" -> viewModel.toggleWheelInverted()
                 "font" -> viewModel.cycleFontSize(readCurrentPermille())
+                "listen" -> {
+                    showWheelMode = false
+                    viewModel.playOrToggleConferenceAudio(lightAudio, lightContext.filesDir)
+                }
                 "library" -> {
                     showWheelMode = false
                     goBack()
@@ -2632,6 +2695,48 @@ class ReaderScreen(
                                     }
                                 }
 
+                                if (isConferenceTalk) {
+                                    val listenLabel = when {
+                                        isCurrentTalkAudioActive && audioState.isPlaying -> "Playing"
+                                        isCurrentTalkAudioActive && audioState.isBuffering -> "Loading"
+                                        isCurrentTalkAudioActive -> "Paused"
+                                        else -> "Listen"
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .background(
+                                                color = if (isCurrentTalkAudioActive) {
+                                                    LightThemeTokens.colors.content
+                                                } else {
+                                                    Color.Transparent
+                                                },
+                                                shape = RoundedCornerShape(4.dp),
+                                            )
+                                            .border(
+                                                width = 1.dp,
+                                                color = LightThemeTokens.colors.content.copy(
+                                                    alpha = if (isCurrentTalkAudioActive) 0.95f else 0.7f
+                                                ),
+                                                shape = RoundedCornerShape(4.dp)
+                                            )
+                                            .lightClickable {
+                                                viewModel.playOrToggleConferenceAudio(lightAudio, lightContext.filesDir)
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        LightText(
+                                            text = listenLabel,
+                                            variant = LightTextVariant.Detail,
+                                            color = if (isCurrentTalkAudioActive) {
+                                                LightThemeTokens.colors.background
+                                            } else {
+                                                LightThemeTokens.colors.content
+                                            },
+                                        )
+                                    }
+                                }
+
                                 if (supportsParagraphMode) {
                                     Box(
                                         modifier = Modifier
@@ -3123,6 +3228,34 @@ class ReaderScreen(
                         }
                     }
 
+                    // Inline General Conference Audio Player Bar (follow along while reading)
+                    if (!isFullScreen && !isSelectingNoteWords && composingNote == null && isConferenceTalk && audioState.isVisible) {
+                        val playingDifferentTalk = audioState.activeTalkId != null && audioState.activeTalkId != chapter?.id
+                        ConferenceAudioBar(
+                            state = audioState,
+                            showTitleRow = playingDifferentTalk,
+                            showOpenTalkHint = playingDifferentTalk,
+                            onOpenActiveTalk = if (playingDifferentTalk) {
+                                audioState.activeTalkId?.let { activeId ->
+                                    { viewModel.loadContent(activeId, explicitScrollPermille = 0) }
+                                }
+                            } else {
+                                null
+                            },
+                            onTogglePlayPause = ConferenceAudioController::togglePlayPause,
+                            onSkipBack15 = { ConferenceAudioController.seekBy(-ConferenceAudioController.SKIP_INTERVAL_MS) },
+                            onSkipForward15 = { ConferenceAudioController.seekBy(ConferenceAudioController.SKIP_INTERVAL_MS) },
+                            onPreviousTalk = ConferenceAudioController::skipToPrevious,
+                            onNextTalk = ConferenceAudioController::skipToNext,
+                            onSeekToFraction = ConferenceAudioController::seekToFraction,
+                            onCycleSpeed = ConferenceAudioController::cycleSpeed,
+                            onToggleSaveOffline = {
+                                ConferenceAudioController.toggleSaveCurrentOffline(lightContext.filesDir)
+                            },
+                            onClose = ConferenceAudioController::dismissAndStop,
+                        )
+                    }
+
                     // Quiet Bottom Page Bar in Paged Mode (strictly fixed single-line height & always
                     // reserved in Paged mode so long hymn/talk prev/next labels NEVER resize the
                     // viewport or trigger a repagination oscillation loop!)
@@ -3358,6 +3491,16 @@ class ReaderScreen(
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     viewModel.togglePageMode(readCurrentPermille())
+                                }
+                                if (isConferenceTalk) {
+                                    val playingThis = isCurrentTalkAudioActive && audioState.isPlaying
+                                    HudChip(
+                                        label = if (playingThis) "Pause" else "Listen",
+                                        active = playingThis,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        viewModel.playOrToggleConferenceAudio(lightAudio, lightContext.filesDir)
+                                    }
                                 }
                                 if (supportsParagraphMode) {
                                     HudChip(

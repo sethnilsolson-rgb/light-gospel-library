@@ -36,6 +36,19 @@ object GeneralConferenceData {
      */
     fun getBundledTalkEntities(): List<ConferenceTalkEntity> = bundledEntities
 
+    private fun mergedEntitiesById(
+        dbTalks: List<ConferenceTalkEntity>,
+    ): LinkedHashMap<String, ConferenceTalkEntity> {
+        val mergedById = LinkedHashMap<String, ConferenceTalkEntity>()
+        // Start with synced DB talks (ignoring legacy 2024-10)
+        dbTalks
+            .filter { it.periodId >= "2026-10" && !it.talkId.contains("2024-10") }
+            .forEach { mergedById[it.talkId] = it }
+        // Bundled verified talks always win over any older cached DB rows for the same talkId
+        bundledEntities.forEach { mergedById[it.talkId] = it }
+        return mergedById
+    }
+
     /**
      * Merges bundled talks (October 2026) with any dynamically synced talks from Room DB.
      * Newer conferences appear first; within each period, sessions and talks preserve conference order.
@@ -43,13 +56,7 @@ object GeneralConferenceData {
     fun getConferencePeriods(
         dbTalks: List<ConferenceTalkEntity> = emptyList(),
     ): List<ConferencePeriod> {
-        val mergedById = LinkedHashMap<String, ConferenceTalkEntity>()
-        // Start with bundled October 2026 talks
-        bundledEntities.forEach { mergedById[it.talkId] = it }
-        // Overlay / add any downloaded talks from DB (ignoring legacy 2024-10 or non-authentic slugs)
-        dbTalks
-            .filter { it.periodId >= "2026-10" && !it.talkId.contains("2024-10") }
-            .forEach { mergedById[it.talkId] = it }
+        val mergedById = mergedEntitiesById(dbTalks)
 
         val allEntities = mergedById.values.toList()
         if (allEntities.isEmpty()) return emptyList()
@@ -77,6 +84,7 @@ object GeneralConferenceData {
                                     session = entity.sessionName,
                                     period = entity.periodName,
                                     summary = entity.summary,
+                                    audioUrl = entity.audioUrl.takeIf { it.isNotBlank() },
                                 )
                             }
                         )
@@ -93,6 +101,33 @@ object GeneralConferenceData {
     }
 
     /**
+     * Returns all talks in the same conference period as [talkId], ordered by session and talk order,
+     * for continuous audio playback across the conference.
+     */
+    fun getTalkQueueForTalk(
+        talkId: String,
+        dbTalks: List<ConferenceTalkEntity> = emptyList(),
+    ): List<ConferenceTalk> {
+        val mergedById = mergedEntitiesById(dbTalks)
+        val target = mergedById[talkId] ?: return emptyList()
+        return mergedById.values
+            .filter { it.periodId == target.periodId }
+            .sortedWith(compareBy<ConferenceTalkEntity> { it.sessionOrder }.thenBy { it.talkOrder })
+            .map { entity ->
+                ConferenceTalk(
+                    id = entity.talkId,
+                    title = entity.title,
+                    speaker = entity.speaker,
+                    speakerTitle = entity.speakerTitle,
+                    session = entity.sessionName,
+                    period = entity.periodName,
+                    summary = entity.summary,
+                    audioUrl = entity.audioUrl.takeIf { it.isNotBlank() },
+                )
+            }
+    }
+
+    /**
      * Builds a full [ContentChapter] for a conference talk with proper previous/next talk navigation
      * within the same conference period.
      */
@@ -100,11 +135,7 @@ object GeneralConferenceData {
         talkId: String,
         dbTalks: List<ConferenceTalkEntity> = emptyList(),
     ): ContentChapter? {
-        val mergedById = LinkedHashMap<String, ConferenceTalkEntity>()
-        bundledEntities.forEach { mergedById[it.talkId] = it }
-        dbTalks
-            .filter { it.periodId >= "2026-10" && !it.talkId.contains("2024-10") }
-            .forEach { mergedById[it.talkId] = it }
+        val mergedById = mergedEntitiesById(dbTalks)
 
         val target = mergedById[talkId] ?: return null
 
@@ -136,6 +167,7 @@ object GeneralConferenceData {
             nextId = nextTalk?.talkId,
             prevLabel = prevTalk?.title,
             nextLabel = nextTalk?.title,
+            audioUrl = target.audioUrl.takeIf { it.isNotBlank() },
         )
     }
 }

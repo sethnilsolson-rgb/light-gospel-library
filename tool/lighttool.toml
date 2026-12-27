@@ -1,10 +1,10 @@
 [tool]
 id = "com.setholson.gospellibrary"
 label = "Gospel Library"
-versionCode = 52
-versionName = "2.4.7"
+versionCode = 53
+versionName = "2.5.0"
 permissions = ["android.permission.INTERNET"]
-capabilities = ["tool-manager-provider"]
+capabilities = ["tool-manager-provider", "detached-audio"]
 # for the LightOS emulator, use the line below and build with -DlightSdk.allowAltServerPackage=true
 # serverPackage = "com.thelightphone.sdk.emulator"
 serverPackage = "com.lightos"

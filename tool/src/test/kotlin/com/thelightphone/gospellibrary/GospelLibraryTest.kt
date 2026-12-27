@@ -1474,4 +1474,178 @@ class GospelLibraryTest {
         assertEquals(1, GospelReaderPaginator.pageIndexForAnchor(pages, page1.startAnchor()!!))
         assertEquals(0, GospelReaderPaginator.pageIndexForAnchor(pages, page0.startAnchor()!!))
     }
+
+    @Test
+    fun bundledOctober2026TalksIncludeAllRestoredListSectionsAndAudioUrls() {
+        val loaded = GeneralConferenceData.ensureBundledLoaded { path ->
+            File("src/main/assets/$path").takeIf { it.exists() }?.inputStream()
+        }
+        assertEquals(38, loaded.size, "Expected all 38 October 2026 General Conference talks")
+
+        // Every talk must have a verified MP3 audio URL
+        loaded.forEach { talk ->
+            assertTrue(
+                talk.audioUrl.startsWith("https://") && talk.audioUrl.endsWith(".mp3"),
+                "Expected valid MP3 audioUrl for ${talk.talkId}, got: ${talk.audioUrl}",
+            )
+        }
+
+        // Verify the 4 talks that previously missed <ol>/<ul> list items now have 100% of their text
+        val byId = loaded.associateBy { it.talkId }
+
+        val chibotaParas = byId["gc/2026-10/42chibota"]!!.paragraphs.split("\n\n")
+        assertTrue(chibotaParas.any { it.startsWith("1. ") }, "Chibota missing numbered item 1")
+        assertTrue(chibotaParas.any { it.startsWith("2. ") }, "Chibota missing numbered item 2")
+        assertTrue(chibotaParas.any { it.startsWith("3. ") }, "Chibota missing numbered item 3")
+
+        val dubeParas = byId["gc/2026-10/45dube"]!!.paragraphs.split("\n\n")
+        assertTrue(dubeParas.any { it.startsWith("1. ") }, "Dube missing numbered item 1")
+        assertTrue(dubeParas.any { it.startsWith("2. ") }, "Dube missing numbered item 2")
+        assertTrue(dubeParas.any { it.startsWith("3. ") }, "Dube missing numbered item 3")
+
+        val spannaus = byId["gc/2026-10/52munoz-spannaus"]!!
+        val spannausParas = spannaus.paragraphs.split("\n\n")
+        for (n in 1..7) {
+            assertTrue(
+                spannausParas.any { it.startsWith("$n. ") },
+                "Spannaus missing numbered item $n",
+            )
+        }
+
+        val villanuevaParas = byId["gc/2026-10/53villanueva"]!!.paragraphs.split("\n\n")
+        val bulletCount = villanuevaParas.count { it.startsWith("• ") }
+        assertEquals(6, bulletCount, "Villanueva should contain all 6 bulleted tithing blessings")
+
+        // Bundled verified talks must override any older stale DB rows with missing paragraphs or blank audioUrl
+        val staleSpannaus = spannaus.copy(
+            paragraphs = "Truncated old copy",
+            audioUrl = "",
+        )
+        val mergedChapter = GeneralConferenceData.getTalkContent(
+            "gc/2026-10/52munoz-spannaus",
+            dbTalks = listOf(staleSpannaus),
+        )
+        assertNotNull(mergedChapter)
+        assertTrue(mergedChapter.verses.size > 20, "Bundled verified text must override stale DB row")
+        assertEquals(spannaus.audioUrl, mergedChapter.audioUrl)
+
+        // Talk queue contains all 38 talks in conference order with audio URLs
+        val queue = GeneralConferenceData.getTalkQueueForTalk("gc/2026-10/52munoz-spannaus")
+        assertEquals(38, queue.size)
+        assertTrue(queue.all { !it.audioUrl.isNullOrBlank() })
+    }
+
+    @Test
+    fun conferenceSyncParserExtractsListsNestedFootersSsrManifestAndAudioUrls() {
+        val ssrHtml = """
+            <html>
+            <head><script>window.__DATA__={"mediaUrl":"https:\/\/binary-lookup.churchofjesuschrist.org\/v1\/assets\/abc-123\/default\/default.mp3"}</script></head>
+            <body>
+            <article>
+              <header>
+                <h1>Faith in Every Step</h1>
+                <p class="author-name">By Elder Sample Speaker</p>
+                <p class="author-role">Of the Seventy</p>
+              </header>
+              <div class="body-block">
+                <p id="p1">Opening paragraph.</p>
+                <div class="blockquote">
+                  <p>Quoted scripture text.</p>
+                  <footer><p>1 Nephi 3:7</p></footer>
+                </div>
+                <ol class="decimal">
+                  <li data-marker="1."><p>First invitation.</p></li>
+                  <li data-marker="2."><p>Second invitation.</p></li>
+                </ol>
+                <ul class="bullet">
+                  <li><p>First blessing.</p></li>
+                  <li><p>Second blessing.</p></li>
+                </ul>
+                <p id="p_end">Closing testimony in the name of Jesus Christ, amen.</p>
+              </div>
+              <footer class="notes"><p>Footnote 1 should not be included.</p></footer>
+            </article>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val extractedAudio = ConferenceSyncService.extractAudioUrl(ssrHtml)
+        assertEquals(
+            "https://binary-lookup.churchofjesuschrist.org/v1/assets/abc-123/default/default.mp3",
+            extractedAudio,
+        )
+
+        val parsed = ConferenceSyncService.parseChurchOrgTalkHtml(
+            talkUri = "/general-conference/2027/04/21sample",
+            htmlBody = ssrHtml,
+            fallbackTitle = "Faith in Every Step",
+            periodId = "2027-04",
+            periodName = "April 2027",
+            year = 2027,
+            monthName = "April",
+            sessionName = "Saturday Afternoon Session",
+            sessionOrder = 1,
+            talkOrder = 0,
+            audioUrl = extractedAudio,
+        )
+        assertNotNull(parsed)
+        assertEquals(extractedAudio, parsed.audioUrl)
+        val parsedParas = parsed.paragraphs.split("\n\n")
+        assertTrue(parsedParas.contains("1. First invitation."), "Missing <ol> item 1: $parsedParas")
+        assertTrue(parsedParas.contains("2. Second invitation."), "Missing <ol> item 2: $parsedParas")
+        assertTrue(parsedParas.contains("• First blessing."), "Missing <ul> item 1: $parsedParas")
+        assertTrue(parsedParas.contains("• Second blessing."), "Missing <ul> item 2: $parsedParas")
+        assertTrue(
+            parsedParas.any { it.contains("Closing testimony") },
+            "Embedded <footer> inside body-block must not truncate talk!",
+        )
+        assertTrue(
+            parsedParas.none { it.contains("Footnote 1") },
+            "Outer notes footer should stay excluded",
+        )
+
+        val ssrManifest = """
+            <html>
+            <script>var ignored = "/study/general-conference/2027/04/99script?lang=eng";</script>
+            <div class="body">
+              <h2 id="s1"><p class="title">Saturday Morning Session</p></h2>
+              <a href="/study/general-conference/2027/04/11first?lang=eng"><p class="title">First Talk</p></a>
+              <a href="/study/general-conference/2027/04/saturday-morning-session?lang=eng"><p class="title">Full Session</p></a>
+              <h2 id="s2"><p class="title">Sunday Afternoon Session</p></h2>
+              <a href="/study/general-conference/2027/04/51final?lang=eng"><p class="title">Final Talk</p></a>
+            </div>
+            </html>
+        """.trimIndent()
+        val manifest = ConferenceSyncService.parseChurchOrgManifest(ssrManifest, 2027, "04")
+        assertEquals(2, manifest.size)
+        assertEquals("Saturday Morning Session", manifest[0].sessionName)
+        assertEquals(listOf("/general-conference/2027/04/11first"), manifest[0].talkUris)
+        assertEquals("Sunday Afternoon Session", manifest[1].sessionName)
+        assertEquals(listOf("/general-conference/2027/04/51final"), manifest[1].talkUris)
+    }
+
+    @Test
+    fun conferenceAudioHelpersFormatTimeSpeedIdsAndOfflineNames() {
+        val ctrl = com.thelightphone.gospellibrary.data.ConferenceAudioController
+        assertEquals("0:00", ctrl.formatAudioTime(0L))
+        assertEquals("3:05", ctrl.formatAudioTime(185_000L))
+        assertEquals("1:02:09", ctrl.formatAudioTime(3_729_000L))
+
+        assertEquals("1×", ctrl.formatPlaybackSpeed(1.0f))
+        assertEquals("1.25×", ctrl.formatPlaybackSpeed(1.25f))
+        assertEquals("1.5×", ctrl.formatPlaybackSpeed(1.5f))
+        assertEquals("2×", ctrl.formatPlaybackSpeed(2.0f))
+        assertEquals("0.8×", ctrl.formatPlaybackSpeed(0.8f))
+        assertEquals(1.25f, ctrl.nextPlaybackSpeed(1.0f))
+        assertEquals(0.8f, ctrl.nextPlaybackSpeed(2.0f))
+
+        val encoded = ctrl.encodeAudioItemId("eng", "gc/2026-10/52munoz-spannaus")
+        assertEquals("eng|gc/2026-10/52munoz-spannaus", encoded)
+        assertEquals("gc/2026-10/52munoz-spannaus", ctrl.decodeTalkIdFromItemId(encoded))
+        assertEquals("eng", ctrl.decodeLangFromItemId(encoded))
+        assertEquals(
+            "eng__gc__2026-10__52munoz-spannaus.mp3",
+            ctrl.offlineAudioFileName("gc/2026-10/52munoz-spannaus", "eng"),
+        )
+    }
 }

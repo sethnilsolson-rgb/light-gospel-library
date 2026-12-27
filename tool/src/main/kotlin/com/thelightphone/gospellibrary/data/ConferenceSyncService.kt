@@ -48,6 +48,7 @@ data class RemoteTalk(
     val summary: String = "",
     val paragraphs: List<String> = emptyList(),
     val content: String = "",
+    val audioUrl: String = "",
 )
 
 data class ParsedSessionManifest(
@@ -63,11 +64,24 @@ data class ConferenceSyncResult(
 
 object ConferenceSyncService {
 
-    private const val CHURCH_API_BASE =
-        "https://www.churchofjesuschrist.org/study/api/v3/language-pages/type/content?lang=eng&uri="
+    private const val CHURCH_STUDY_BASE =
+        "https://www.churchofjesuschrist.org/study"
 
+    private val SCRIPT_TAG_REGEX =
+        Regex("""<script\b[^>]*>.*?</script>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val ARTICLE_TAG_REGEX =
+        Regex("""<article\b[^>]*>(.*?)</article>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val BODY_BLOCK_OPEN_REGEX =
+        Regex("""<div\b[^>]*class="[^"]*\bbody-block\b[^"]*"[^>]*>""", RegexOption.IGNORE_CASE)
+    private val DIV_TAG_REGEX =
+        Regex("""<(/?)div\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val BLOCK_TAG_REGEX =
-        Regex("""<(p|h2|h3|h4|li)(?:\s[^>]*)?>(.*?)</\1>""", setOf(RegexOption.DOT_MATCHES_ALL))
+        Regex("""<(p|h2|h3|h4|h5|h6|li)(\s[^>]*)?>(.*?)</\1>""", setOf(RegexOption.DOT_MATCHES_ALL))
+    private val DATA_MARKER_REGEX = Regex("""data-marker="([^"]+)"""")
+    private val BINARY_LOOKUP_MP3_REGEX =
+        Regex("""https://binary-lookup\.churchofjesuschrist\.org/[^"'\\\s<>]+?\.mp3(?:\?[^"'\\\s<>]*)?""")
+    private val GENERIC_MP3_REGEX =
+        Regex("""https?://[^"'\\\s<>]+?\.mp3(?:\?[^"'\\\s<>]*)?""")
     private val SUP_MARKER_REGEX =
         Regex("""<sup[^>]*class="[^"]*marker[^"]*"[^>]*>.*?</sup>""", setOf(RegexOption.DOT_MATCHES_ALL))
     private val SUP_NUMBER_REGEX =
@@ -202,6 +216,7 @@ object ConferenceSyncService {
                                     val talkJson = pageFetcher(talkUri) ?: return@withPermit null
                                     val talkBody = extractContentBody(talkJson)
                                     val metaTitle = extractMetaTitle(talkJson)
+                                    val audioUrl = extractAudioUrl(talkJson)
                                     parseChurchOrgTalkHtml(
                                         talkUri = talkUri,
                                         htmlBody = talkBody,
@@ -213,6 +228,7 @@ object ConferenceSyncService {
                                         sessionName = session.sessionName,
                                         sessionOrder = sIdx,
                                         talkOrder = tIdx,
+                                        audioUrl = audioUrl,
                                     )
                                 } catch (e: CancellationException) {
                                     throw e
@@ -241,17 +257,19 @@ object ConferenceSyncService {
         }
     }
 
-    private fun fetchApiPage(uriPath: String): String? {
-        val fullUrl = "$CHURCH_API_BASE$uriPath"
+    internal fun fetchStudyPage(uriPath: String, langCode: String = "eng"): String? {
+        val normalizedPath = if (uriPath.startsWith("/")) uriPath else "/$uriPath"
+        val fullUrl = "$CHURCH_STUDY_BASE$normalizedPath?lang=$langCode"
         var connection: HttpURLConnection? = null
         try {
             val url = URI(fullUrl).toURL()
             connection = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
-                readTimeout = 15000
+                readTimeout = 20000
                 requestMethod = "GET"
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "Mozilla/5.0 (LightPhone GospelLibrary/1.0)")
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
             }
 
             val code = connection.responseCode
@@ -268,16 +286,90 @@ object ConferenceSyncService {
         }
     }
 
-    internal fun extractContentBody(apiJson: String): String {
-        val root = json.parseToJsonElement(apiJson).jsonObject
-        val content = root["content"]?.jsonObject ?: return ""
-        return content["body"]?.jsonPrimitive?.content ?: ""
+    private fun fetchApiPage(uriPath: String): String? = fetchStudyPage(uriPath, langCode = "eng")
+
+    internal fun extractContentBody(rawResponse: String): String {
+        val trimmed = rawResponse.trimStart()
+        if (trimmed.startsWith("{")) {
+            val root = json.parseToJsonElement(trimmed).jsonObject
+            val content = root["content"]?.jsonObject ?: return ""
+            return content["body"]?.jsonPrimitive?.content ?: ""
+        }
+        val withoutScripts = rawResponse.replace(SCRIPT_TAG_REGEX, "")
+        ARTICLE_TAG_REGEX.find(withoutScripts)?.groupValues?.getOrNull(1)?.let { return it }
+        return withoutScripts
     }
 
-    internal fun extractMetaTitle(apiJson: String): String {
-        val root = json.parseToJsonElement(apiJson).jsonObject
-        val meta = root["meta"]?.jsonObject ?: return ""
-        return meta["title"]?.jsonPrimitive?.content?.trim() ?: ""
+    internal fun extractMetaTitle(rawResponse: String): String {
+        val trimmed = rawResponse.trimStart()
+        if (trimmed.startsWith("{")) {
+            val root = json.parseToJsonElement(trimmed).jsonObject
+            val meta = root["meta"]?.jsonObject ?: return ""
+            return meta["title"]?.jsonPrimitive?.content?.trim() ?: ""
+        }
+        val withoutScripts = rawResponse.replace(SCRIPT_TAG_REGEX, "")
+        val h1 = Regex("""<h1[^>]*>(.*?)</h1>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(withoutScripts)?.groupValues?.getOrNull(1)?.let { cleanHtmlText(it) }
+        if (!h1.isNullOrBlank()) return h1
+        val titleTag = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(withoutScripts)?.groupValues?.getOrNull(1)?.let { cleanHtmlText(it) }
+        return titleTag?.substringBefore(" | ")?.trim().orEmpty()
+    }
+
+    internal fun extractAudioUrl(rawResponse: String): String {
+        val normalized = rawResponse
+            .replace("\\/", "/")
+            .replace("\\u002F", "/", ignoreCase = true)
+        BINARY_LOOKUP_MP3_REGEX.find(normalized)?.value?.let { return it }
+        GENERIC_MP3_REGEX.find(normalized)?.value?.let { return it }
+        return ""
+    }
+
+    /**
+     * Fetches the official MP3 audio URL for a talk in the requested [langCode] on demand.
+     */
+    suspend fun fetchTalkAudioUrl(
+        talkId: String,
+        langCode: String = "eng",
+    ): String? = withContext(Dispatchers.IO) {
+        val parts = talkId.split("/")
+        if (parts.size != 3 || parts[0] != "gc") return@withContext null
+        val periodParts = parts[1].split("-")
+        if (periodParts.size != 2) return@withContext null
+        val talkUri = "/general-conference/${periodParts[0]}/${periodParts[1]}/${parts[2]}"
+        runCatching {
+            val raw = fetchStudyPage(talkUri, langCode = langCode) ?: return@runCatching null
+            extractAudioUrl(raw).takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /**
+     * Extracts the exact inner HTML of `<div class="...body-block...">...</div>` using balanced
+     * `<div>` depth tracking so embedded `<footer>` tags inside quotes or figures can never
+     * truncate the talk.
+     */
+    internal fun extractBalancedBodyBlock(htmlBody: String): String {
+        val openMatch = BODY_BLOCK_OPEN_REGEX.find(htmlBody)
+        if (openMatch != null) {
+            val start = openMatch.range.last + 1
+            var depth = 1
+            var pos = start
+            while (depth > 0) {
+                val divMatch = DIV_TAG_REGEX.find(htmlBody, pos) ?: return htmlBody.substring(start)
+                if (divMatch.groupValues[1] == "/") {
+                    depth -= 1
+                    if (depth == 0) {
+                        return htmlBody.substring(start, divMatch.range.first)
+                    }
+                } else {
+                    depth += 1
+                }
+                pos = divMatch.range.last + 1
+            }
+            return htmlBody.substring(start)
+        }
+        val footerIdx = htmlBody.indexOf("<footer", ignoreCase = true)
+        return if (footerIdx != -1) htmlBody.substring(0, footerIdx) else htmlBody
     }
 
     internal fun parseChurchOrgManifest(
@@ -285,35 +377,61 @@ object ConferenceSyncService {
         year: Int,
         monthStr: String,
     ): List<ParsedSessionManifest> {
+        val cleanManifest = manifestHtml.replace(SCRIPT_TAG_REGEX, "")
         val sessionSplitRegex = Regex("""<li[^>]*data-content-type="general-conference-session"[^>]*>""")
-        val chunks = sessionSplitRegex.split(manifestHtml).drop(1)
-        val sessions = mutableListOf<ParsedSessionManifest>()
+        val rawChunks = sessionSplitRegex.split(cleanManifest).drop(1)
 
         val sessionTitleRegex = Regex(
-            """<h2[^>]*class="[^"]*label[^"]*"[^>]*>.*?<p[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</p>""",
+            """<h2[^>]*>.*?<p[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</p>""",
             setOf(RegexOption.DOT_MATCHES_ALL)
         )
-        val hrefRegex = Regex("""href="(/study/general-conference/$year/$monthStr/[^"?]+)""")
+        val hrefRegex = Regex("""href="(?:/study)?(/general-conference/$year/$monthStr/[^"?#]+)""")
 
-        chunks.forEachIndexed { idx, chunk ->
-            val sessionName = sessionTitleRegex.find(chunk)
-                ?.groupValues?.getOrNull(1)
-                ?.let { cleanHtmlText(it) }
-                ?.takeIf { it.isNotBlank() }
-                ?: "Session ${idx + 1}"
+        val sessions = mutableListOf<ParsedSessionManifest>()
 
-            val seen = LinkedHashSet<String>()
-            hrefRegex.findAll(chunk).forEach { match ->
-                val rawHref = match.groupValues[1]
-                val uri = rawHref.removePrefix("/study")
-                val slug = uri.substringAfterLast("/")
-                if (!slug.endsWith("-session") && slug.isNotBlank()) {
-                    seen.add(uri)
+        if (rawChunks.isNotEmpty()) {
+            rawChunks.forEachIndexed { idx, chunk ->
+                val sessionName = sessionTitleRegex.find(chunk)
+                    ?.groupValues?.getOrNull(1)
+                    ?.let { cleanHtmlText(it) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Session ${idx + 1}"
+
+                val seen = LinkedHashSet<String>()
+                hrefRegex.findAll(chunk).forEach { match ->
+                    val uri = match.groupValues[1]
+                    val slug = uri.substringAfterLast("/")
+                    if (!slug.endsWith("-session") && slug.isNotBlank()) {
+                        seen.add(uri)
+                    }
+                }
+
+                if (seen.isNotEmpty()) {
+                    sessions.add(ParsedSessionManifest(sessionName = sessionName, talkUris = seen.toList()))
                 }
             }
+            if (sessions.isNotEmpty()) return sessions
+        }
 
-            if (seen.isNotEmpty()) {
-                sessions.add(ParsedSessionManifest(sessionName = sessionName, talkUris = seen.toList()))
+        // Fallback for accordion/SSR markup where sessions are separated by <h2><p class="title">...</p></h2>
+        val headingMatches = sessionTitleRegex.findAll(cleanManifest).toList()
+        if (headingMatches.isNotEmpty()) {
+            headingMatches.forEachIndexed { idx, headingMatch ->
+                val sessionName = cleanHtmlText(headingMatch.groupValues[1]).ifBlank { "Session ${idx + 1}" }
+                val chunkStart = headingMatch.range.last + 1
+                val chunkEnd = headingMatches.getOrNull(idx + 1)?.range?.first ?: cleanManifest.length
+                val chunk = cleanManifest.substring(chunkStart, chunkEnd)
+                val seen = LinkedHashSet<String>()
+                hrefRegex.findAll(chunk).forEach { match ->
+                    val uri = match.groupValues[1]
+                    val slug = uri.substringAfterLast("/")
+                    if (!slug.endsWith("-session") && slug.isNotBlank()) {
+                        seen.add(uri)
+                    }
+                }
+                if (seen.isNotEmpty()) {
+                    sessions.add(ParsedSessionManifest(sessionName = sessionName, talkUris = seen.toList()))
+                }
             }
         }
         return sessions
@@ -330,6 +448,7 @@ object ConferenceSyncService {
         sessionName: String,
         sessionOrder: Int,
         talkOrder: Int,
+        audioUrl: String = "",
     ): ConferenceTalkEntity? {
         val slug = talkUri.trimEnd('/').substringAfterLast('/')
         val talkId = "gc/$periodId/$slug"
@@ -350,22 +469,58 @@ object ConferenceSyncService {
         val kickerRegex = Regex("""<p[^>]*class="[^"]*kicker[^"]*"[^>]*>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL))
         val kicker = kickerRegex.find(htmlBody)?.groupValues?.getOrNull(1)?.let { cleanHtmlText(it) } ?: ""
 
-        val bodyBlockStart = htmlBody.indexOf("""<div class="body-block">""")
-        val bodyHtml = if (bodyBlockStart != -1) {
-            val sub = htmlBody.substring(bodyBlockStart)
-            val footerIdx = sub.indexOf("<footer")
-            if (footerIdx != -1) sub.substring(0, footerIdx) else sub
-        } else {
-            htmlBody
-        }
+        val bodyHtml = extractBalancedBodyBlock(htmlBody)
 
         val paragraphs = mutableListOf<String>()
+        val bulletUlRanges = Regex("""<ul\b[^>]*class="[^"]*\bbullet\b[^"]*"[^>]*>.*?</ul>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .findAll(bodyHtml)
+            .map { it.range }
+            .toList()
         fun extractBlocks(html: String) {
             BLOCK_TAG_REGEX.findAll(html).forEach { match ->
                 val tag = match.groupValues[1]
-                val inner = match.groupValues[2]
-                if (tag == "li" && inner.contains("<p", ignoreCase = true)) {
-                    extractBlocks(inner)
+                val attrs = match.groupValues[2]
+                val inner = match.groupValues[3]
+                if (tag == "li") {
+                    val dataMarker = DATA_MARKER_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()
+                    val isBulleted = bulletUlRanges.any { match.range.first in it }
+                    val prefix = when {
+                        !dataMarker.isNullOrBlank() -> "$dataMarker "
+                        isBulleted -> "• "
+                        else -> ""
+                    }
+                    if (inner.contains("<p", ignoreCase = true)) {
+                        var firstInLi = true
+                        BLOCK_TAG_REGEX.findAll(inner).forEach { innerMatch ->
+                            val cleaned = cleanHtmlText(innerMatch.groupValues[3])
+                            if (cleaned.isNotBlank()) {
+                                val text = if (firstInLi &&
+                                    prefix.isNotEmpty() &&
+                                    !cleaned.startsWith(prefix.trim()) &&
+                                    !cleaned.startsWith("•")
+                                ) {
+                                    "$prefix$cleaned"
+                                } else {
+                                    cleaned
+                                }
+                                paragraphs.add(text)
+                                firstInLi = false
+                            }
+                        }
+                    } else {
+                        val cleaned = cleanHtmlText(inner)
+                        if (cleaned.isNotBlank()) {
+                            val text = if (prefix.isNotEmpty() &&
+                                !cleaned.startsWith(prefix.trim()) &&
+                                !cleaned.startsWith("•")
+                            ) {
+                                "$prefix$cleaned"
+                            } else {
+                                cleaned
+                            }
+                            paragraphs.add(text)
+                        }
+                    }
                     return@forEach
                 }
                 val cleaned = cleanHtmlText(inner)
@@ -379,6 +534,7 @@ object ConferenceSyncService {
         if (title.isBlank() || paragraphs.isEmpty()) return null
 
         val summary = kicker.ifBlank { paragraphs.first().take(140) }
+        val resolvedAudio = audioUrl.ifBlank { extractAudioUrl(htmlBody) }
 
         return ConferenceTalkEntity(
             talkId = talkId,
@@ -394,6 +550,7 @@ object ConferenceSyncService {
             speakerTitle = speakerTitle,
             summary = summary,
             paragraphs = paragraphs.joinToString("\n\n"),
+            audioUrl = resolvedAudio,
         )
     }
 
@@ -484,6 +641,7 @@ object ConferenceSyncService {
                                 speakerTitle = talk.speakerTitle,
                                 summary = talk.summary,
                                 paragraphs = paragraphsText,
+                                audioUrl = talk.audioUrl,
                             )
                         )
                     }

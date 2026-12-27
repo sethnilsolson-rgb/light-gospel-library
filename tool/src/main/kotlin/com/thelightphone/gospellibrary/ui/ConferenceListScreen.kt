@@ -15,13 +15,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.thelightphone.gospellibrary.data.ConferenceAudioController
 import com.thelightphone.gospellibrary.data.GeneralConferenceData
 import com.thelightphone.gospellibrary.data.GospelRepository
 import com.thelightphone.gospellibrary.db.GospelDatabase
@@ -31,6 +35,7 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.audio.DefaultLightAudio
 import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -40,7 +45,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
-import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -169,19 +173,15 @@ class ConferenceListScreen(
     sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, ConferenceListViewModel>(sealedActivity) {
 
+    private val lightAudio = DefaultLightAudio(sealedActivity)
+
     private val repository = GospelRepository.getInstance(
         dbProvider = {
             lightContext.buildDatabase(
                 GospelDatabase::class.java,
                 GospelRepository.DATABASE_NAME
             ) {
-                addMigrations(
-                    GospelDatabase.MIGRATION_2_3,
-                    GospelDatabase.MIGRATION_3_4,
-                    GospelDatabase.MIGRATION_4_5,
-                    GospelDatabase.MIGRATION_5_6,
-                    GospelDatabase.MIGRATION_6_7,
-                )
+                addMigrations(*GospelDatabase.ALL_MIGRATIONS)
                 fallbackToDestructiveMigration()
             }
         },
@@ -232,9 +232,20 @@ class ConferenceListScreen(
         val syncMessage by viewModel.syncMessage.collectAsState()
         val availableLanguages by viewModel.availableLanguages.collectAsState()
         val currentLanguage by viewModel.currentLanguage.collectAsState()
+        val audioState by ConferenceAudioController.state.collectAsState()
 
         val conference = periods.firstOrNull { it.id == selectedPeriodId } ?: periods.firstOrNull()
+        val periodTalkQueue = remember(conference) {
+            conference?.sessions?.flatMap { it.talks }.orEmpty()
+        }
         val showLanguageToggle = availableLanguages.size > 1
+
+        LaunchedEffect(currentLanguage.code) {
+            ConferenceAudioController.refreshSavedOfflineTalks(
+                filesDir = lightContext.filesDir,
+                langCode = currentLanguage.code,
+            )
+        }
 
         LightTheme(colors = themeColors) {
             Box(
@@ -388,32 +399,114 @@ class ConferenceListScreen(
                                 )
 
                                 session.talks.forEach { talk ->
-                                    Column(
+                                    val isActiveTalk = audioState.activeTalkId == talk.id && audioState.isVisible
+                                    val isTalkPlaying = isActiveTalk && audioState.isPlaying
+                                    val isSavedOffline = talk.id in audioState.savedTalkIds
+                                    val fg = LightThemeTokens.colors.content
+                                    val bg = LightThemeTokens.colors.background
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 8.dp)
-                                            .lightClickable {
-                                                navigateTo(screenFactory = { act ->
-                                                    ReaderScreen(act, talk.id)
-                                                })
-                                            }
+                                            .padding(vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        LightText(
-                                            text = talk.title,
-                                            variant = LightTextVariant.Subheading
-                                        )
-                                        if (talk.speaker.isNotBlank()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .lightClickable {
+                                                    navigateTo(screenFactory = { act ->
+                                                        ReaderScreen(act, talk.id)
+                                                    })
+                                                }
+                                        ) {
                                             LightText(
-                                                text = talk.speaker,
-                                                variant = LightTextVariant.Detail,
-                                                lighten = true,
-                                                modifier = Modifier.padding(top = 2.dp)
+                                                text = talk.title,
+                                                variant = LightTextVariant.Subheading
+                                            )
+                                            if (talk.speaker.isNotBlank() || isSavedOffline) {
+                                                val subline = buildString {
+                                                    if (talk.speaker.isNotBlank()) append(talk.speaker)
+                                                    if (isSavedOffline) {
+                                                        if (isNotEmpty()) append(" • ")
+                                                        append("Offline")
+                                                    }
+                                                }
+                                                LightText(
+                                                    text = subline,
+                                                    variant = LightTextVariant.Detail,
+                                                    lighten = true,
+                                                    modifier = Modifier.padding(top = 2.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Spacer(modifier = Modifier.width(10.dp))
+
+                                        val listenLabel = when {
+                                            isTalkPlaying -> "Playing"
+                                            isActiveTalk && audioState.isBuffering -> "Loading"
+                                            isActiveTalk -> "Paused"
+                                            else -> "Listen"
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .background(
+                                                    color = if (isActiveTalk) fg else Color.Transparent,
+                                                    shape = RoundedCornerShape(4.dp),
+                                                )
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = fg.copy(alpha = if (isActiveTalk) 0.95f else 0.5f),
+                                                    shape = RoundedCornerShape(4.dp),
+                                                )
+                                                .lightClickable {
+                                                    ConferenceAudioController.playOrToggleTalk(
+                                                        queue = periodTalkQueue,
+                                                        startTalkId = talk.id,
+                                                        langCode = currentLanguage.code,
+                                                        audio = lightAudio,
+                                                        filesDir = lightContext.filesDir,
+                                                    )
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            LightText(
+                                                text = listenLabel,
+                                                variant = LightTextVariant.Superfine,
+                                                color = if (isActiveTalk) bg else fg,
                                             )
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    if (audioState.isVisible) {
+                        ConferenceAudioBar(
+                            state = audioState,
+                            showTitleRow = true,
+                            showOpenTalkHint = true,
+                            onOpenActiveTalk = audioState.activeTalkId?.let { activeId ->
+                                {
+                                    navigateTo(screenFactory = { act ->
+                                        ReaderScreen(act, activeId)
+                                    })
+                                }
+                            },
+                            onTogglePlayPause = ConferenceAudioController::togglePlayPause,
+                            onSkipBack15 = { ConferenceAudioController.seekBy(-ConferenceAudioController.SKIP_INTERVAL_MS) },
+                            onSkipForward15 = { ConferenceAudioController.seekBy(ConferenceAudioController.SKIP_INTERVAL_MS) },
+                            onPreviousTalk = ConferenceAudioController::skipToPrevious,
+                            onNextTalk = ConferenceAudioController::skipToNext,
+                            onSeekToFraction = ConferenceAudioController::seekToFraction,
+                            onCycleSpeed = ConferenceAudioController::cycleSpeed,
+                            onToggleSaveOffline = {
+                                ConferenceAudioController.toggleSaveCurrentOffline(lightContext.filesDir)
+                            },
+                            onClose = ConferenceAudioController::dismissAndStop,
+                        )
                     }
                 }
             }

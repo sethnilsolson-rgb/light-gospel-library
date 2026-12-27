@@ -525,6 +525,7 @@ data class ConferenceTalk(
     val session: String,
     val period: String,
     val summary: String,
+    val audioUrl: String? = null,
 )
 
 data class ConferenceSessionGroup(
@@ -556,6 +557,7 @@ data class ContentChapter(
     val nextLabel: String? = null,
     val prevLabel: String? = null,
     val langCode: String = "eng",
+    val audioUrl: String? = null,
 )
 
 enum class ReaderFontSize(val label: String, val displayLabel: String) {
